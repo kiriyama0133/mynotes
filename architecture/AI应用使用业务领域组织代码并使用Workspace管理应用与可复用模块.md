@@ -678,3 +678,253 @@ await ws.close()
 那么如何让这些工具在前端调用呢，我们的agent本身是运行在后端的，为了使用到前端的OPFS能力，我们需要实现一套代收发机制，后端需要去定义一个叫做伪工具的东西。
 
 mafService中，我们需要定义工具，但是不去真正执行文件读写，而是当做信号转发出去，当 LLM 决定调用 `write_file` 时，后端 `MafService` 的 Agent 循环会捕获到这个 `FunctionCallContent`。
+
+
+---
+
+## 插件契约与动态微前端扩展架构
+
+当 AI 应用从「几个内置页面」演进成「可持续生长的工作台」时，很快会撞上两堵墙：
+
+1. **工具耦合墙**：文件系统、画布操作、截图、数据库查询如果直接写死在某个微应用里，既没法按需启停，也没法跨应用安全复用（比如 Agent 需要读取 Design 的画布，但绝不能拥有修改画布的写权限）。
+2. **分发与更新墙**：桌面端 Electron 打包后的代码都在只读的 `app.asar` / `extraResources` 中，如果每次改一行聊天 UI 或画布交互都要重打几百 MB 的安装包，迭代效率会直接崩盘。
+
+解决这两个问题的核心框架思维，是把整个平台收敛为 **「极简不可变基座 + 可插拔扩展」**：
+
+```text
+不可变基座（随安装包分发，极少变动）
+├── Electron 主进程（IPC 门禁 / SQLite / Overlay 静态服务 / 窗口壳）
+├── host-app（纯工作台外壳：导航、侧栏、定高 Dock 栏、设置容器、RemoteBoundary）
+└── remote-Tools（统一市场：工具插件 & 微应用的拖入安装、OTA 升级、回滚、README 展示）
+
+双轨动态扩展（落地在可写的 <userData>/ 目录，热插拔 + OTA 空中更新）
+├── 轨 1：能力插件（@kiriyama-agent/tool-sdk）   → <userData>/plugins/<id>/
+└── 轨 2：微前端应用（@kiriyama-agent/remote-sdk） → <userData>/apps/<id>/<version>/
+```
+
+所有具体业务（Chat、Agent、OpenPencil 画布、模型与搜索配置、后端 `serverUrl`、Agent 对话轮数）**全部下放到动态微应用和插件中**，`host-app` 自身保持零业务耦合。
+
+---
+
+### 工具插件契约
+
+工具插件回答的是：**「怎么让第三方或官方包安全地为 LLM 扩展新能力，并且宿主能真正执行、严格分流、校验依赖？」**
+
+#### 单一事实来源
+
+写工具最怕「TS 类型、运行时入参校验、喂给大模型的 JSON Schema」三处各写一份，改一个漏两个。SDK 用 `defineTool` 把三者合一：
+
+```ts
+import { definePlugin, defineTool, z } from '@kiriyama-agent/tool-sdk'
+
+export const listDirTool = defineTool({
+  name: 'fs_node_list_dir',
+  description: 'List direct children of a directory inside the local workspace.',
+  // 可选：单工具级平台与微前端分流约束（缺省继承插件级声明）
+  platforms: ['desktop'],
+  appIds: ['remote-agent'],
+  parameters: z.object({
+    path: z.string().optional().describe('Absolute workspace path, defaults to "/".'),
+  }).strict(),
+  async execute(args, context) {
+    // args 自动推导出精确类型，且在进入 execute 前已通过 Zod safeParse 校验
+    context.logger.info(`list_dir ${args.path ?? '/'}`)
+    return '...'
+  },
+})
+```
+
+`defineTool` 在构建和运行时会完成三件事：
+- 通过 `z.toJSONSchema(schema)` 自动剥离 `$schema` 元字段，生成干净的 OpenAI/Anthropic 兼容 JSON Schema；
+- `invoke(rawArgs, context)` 先执行 `safeParse`，入参不合法直接抛出结构化错误，不让脏数据进入底层逻辑；
+- 统一把返回值归一化为 `{ content, images?, change? }`（截图走 `images` 多模态通道，文件 diff 走 `change` 仅给 UI 渲染，绝不把 base64 塞进文本污染上下文）。
+
+#### 二维权限分流：`platforms` × `appIds`
+
+一个常见事故是：**Agent 微应用里突然能调用 Design 画布的写入工具 `pencil_upsert_nodes`**，或者 **Web 浏览器里把只支持 Desktop Node 的本地命令工具发给了大模型**。
+
+因此契约在插件级与单工具级同时约束两个正交维度：
+
+| 维度 | 取值 | 解决什么问题 |
+| --- | --- | --- |
+| `platforms` | `'desktop' \| 'browser'` 数组 | 隔离平台能力。`runtime: 'node'` 插件强制只能包含 `'desktop'` |
+| `appIds` | 目标微前端 ID 数组（如 `['remote-design']`）或 `['*']` | 隔离业务边界，实现**读写分离** |
+
+以 OpenPencil 插件（`tools/openpencil-plugin/index.ts`）为例：
+- 插件级默认声明 `appIds: ['remote-design']`；
+- **7 个只读交付工具**（`pencil_list_canvases`、`pencil_get_design_bundle`、`pencil_render_preview` 等）在单工具级显式放宽为 `appIds: ['remote-design', 'remote-agent']`，让 Agent 能读取设计稿写代码；
+- **11 个画布编辑工具**继承插件级 `['remote-design']`，Agent 永远看不见也调不到。
+
+`@agent/tools` 的 `ToolRegistry.isToolAllowed(tool, { appId, platform })` 与 Electron 主进程的 `plugins.invokeTool` 会做**双重把关**。
+
+#### 确定性 GUID 与前置插件依赖契约
+
+如果插件 A（如 `fs-node`）依赖插件 B（如 `fs`），只靠字符串 `id` 校验有两个隐患：**同名冒名插件**与**大版本不兼容漂移**。
+
+解决方案是引入 **确定性 RFC 4122 UUIDv5（`guid`）**：
+
+```ts
+// 基于固定命名空间 + "id@version" 生成纯 JS 确定性 UUIDv5（Browser 与 Node 结果完全一致）
+export function generatePluginGuid(id: string, version: string): string {
+  // 同一 id@version 每次打包 GUID 完全一致，保证下游引用可复现；
+  // 一旦修改 id 或升级 version，GUID 必然变化，自动拦截版本错配。
+}
+```
+
+下游插件在 `manifest.dependencies` 中显式锁定前置插件的 `id + guid`：
+
+```ts
+dependencies: [
+  {
+    id: 'com.kiriyama.fs',
+    guid: generatePluginGuid('com.kiriyama.fs', '1.0.0'), // 36f4af14-0140-5217-a1e8-00274c724e82
+    name: 'Workspace Filesystem Core',
+    version: '1.0.0',
+  },
+]
+```
+
+由此形成两层保护：
+1. **UI 层（`remote-Tools`）**：安装、启用、禁用、卸载时实时校验，缺失或 GUID 不匹配立即弹出 Toast，精准提示前置插件的 `id` 与 `GUID`；
+2. **运行时层（`syncInstalledPluginsToRegistry`）**：装载进全局 `toolRegistry` 前二次校验，前置依赖不满足的插件直接拒绝激活。
+
+#### 4. 双运行时与 `kiriyama-pack-plugin` 打包器
+
+- **`runtime: 'node'`**：打包脚本通过 `esbuild` 打成单文件 `tools/index.cjs`；桌面端主进程在 `agent:plugins:invoke-tool` 中校验路径无 `..` 穿越、清 `require.cache`、注入 `ToolContext`（含 `config`、`workspaceDir`、`AbortSignal.timeout(60_000)`、走 `stderr` 的 `logger`——**严禁 `console.log` 污染 stdio/IPC**）并执行。
+- **`runtime: 'browser'`**：打成单文件 `index.js`（ESM），渲染进程通过 `readScript` 读取后经 Blob URL 动态 `import()` 装载，并通过 `globalThis[Symbol.for(...)]` 与微应用能力桥（如 `@agent/fs/provider-state` 或 `@agent/openpencil/bridge`）通信。
+
+---
+
+### 动态微前端契约与 Electron 空中更新
+
+微应用扩展回答的是：**「Electron 打包后 `app.asar` 是只读的，如何做到像 VS Code 装扩展一样动态安装微应用、常驻 Dock/设置组件、并支持 OTA 空中更新与秒级回滚？」**
+
+#### 绕过 `app.asar` 只读限制
+
+Electron 永远不应该去修改 `app.asar`。桌面端主进程本来就启了一个本地回环 HTTP 服务（`web-server.ts`，监听 `127.0.0.1:<port>`，解决 `file://` 协议下 ESM 与联邦 CORS 被拒的问题）。我们只需把它升级为 **Overlay 路由**：
+
+```ts
+// apps/desktop/src/main/web-server.ts
+function resolveOverlayOrBase(baseRoot: string, options: WebServerOptions, rawUrl: string) {
+  const pathname = decodeURIComponent(rawUrl.split('?')[0] ?? '/')
+
+  // 1. 优先命中 <userData>/apps/<appId>/<activeVersion>/（可写数据盘，带 Cache-Control: no-cache）
+  if (options.resolveRemoteDir && pathname.startsWith('/remotes/')) {
+    const rest = pathname.slice('/remotes/'.length)
+    const slashIdx = rest.indexOf('/')
+    if (slashIdx > 0) {
+      const appId = rest.slice(0, slashIdx)
+      const subPath = rest.slice(slashIdx + 1)
+      const overlayRoot = options.resolveRemoteDir(appId)
+      if (overlayRoot) {
+        const candidate = resolveInsideRoot(overlayRoot, `/${subPath}`)
+        if (candidate) return { file: candidate, isOverlay: true }
+      }
+    }
+  }
+
+  // 2. 未命中则回退到只读基座目录 extraResources/web/
+  const fallback = resolveInsideRoot(baseRoot, pathname)
+  return fallback ? { file: fallback, isOverlay: false } : null
+}
+```
+
+Overlay路由技术是一种在网络之上叠加的逻辑路由层，它可以通过隧道技术将原始数据包封装在另一个网络协议比如说IP中进行传输，使得底层物理网络对上层逻辑网络透明。
+
+因此核心在于封装与隧道，原始的完整数据包作为载荷，整体打包进入一个新的外层数据包里，通过特定协议在物理网络两端建立一条点对点的逻辑通道，封装后的数据包通过该通道进行传输。我们可以使用通用隧道GRE、Docker Overlay、专用协议比如VXLAN来实现。在数据中心或者kubernets等场景下，常使用VXLAN协议，它通过将二层以太网帧封装在UDP报文中传输，支持高达1600万个虚拟网络，解决了传统VLAN数量受限的问题。
+
+因此，在叠加的概念上，我们可以实现文件系统、资源层面上的overlay。在底层的只读基础之上，叠加一层动态的、可写的数据，并且优先使用上层数据，这样我们就可以实现一个微前端或者资源的两级解析机制。这里，我们的微前端资源被当成了overlay，可以动态生成的资源，热更新的代码等，之后空中更新也很方便。
+
+配合 SQLite `remote_apps` 表（记录 `active_version` 与 `previous_version`）实现 **原子 OTA 与秒级回滚**：
+
+```text
+<userData>/apps/remote-sample/
+├── 1.0.0/   # 历史版本（绝不覆盖）
+└── 1.1.0/   # 当前激活版本（含 app.manifest.json + remoteEntry.js + assets/ + README.md）
+```
+
+- **OTA 升级**：`net.fetch` 下载 `.zip` → 校验 `sha256` → 解压到独立版本目录 `1.1.0/` → 校验 `app.manifest.json`（含 `hostApiVersion` Semver 兼容检查）→ 原子更新 SQLite `active_version = '1.1.0', previous_version = '1.0.0'`；
+- **崩溃回滚**：如果新版本在宿主的 `<RemoteBoundary>` 渲染抛错，点击「回滚到 v1.0.0」直接把数据库里的 `active_version` 与 `previous_version` 互换并重新注册联邦入口，**永不把桌面端更新砖掉**。
+
+#### 运行时动态联邦加载的两个关键坑
+
+从构建期写死 `vite.config.ts` 的 `remotes` 切换为 `@module-federation/runtime` 动态加载后，有两个非常隐蔽的实战坑必须记住：
+
+注册与响应式渲染的时序竞态，因为微前端架构里@module-federation/runtime 是一个全局、非响应式单例的注册表，vue则是需要响应式来驱动视图更新的。
+
+如果我们需要触发vue的渲染，dom挂载的时候组件内部去执行`loadRemote()`，此时 MF 的注册表里还是空的，就会直接报错`Remote "xxx" is not registered` 的致命错误，因此需要先注册后赋值的顺序。
+
+必须**先调用 `registerRemotes(...)`，再更新 Vue 响应式列表**：
+
+```ts
+// ✅ 正确顺序：先向 MF Runtime 注册，再触发响应式列表更新
+if (toRegister.length > 0) {
+  registerRemotes(
+    toRegister.map((item) => ({
+      name: item.federationName,
+      entry: item.entryPath, // http://127.0.0.1:<port>/remotes/<id>/remoteEntry.js?v=<ver>
+      type: 'module',
+    })),
+    { force: true }
+  )
+}
+installedApps.value = list
+```
+
+然后是`defineAsyncComponent` 对 `{ default: Component }` 的静默白屏，这个不是网络、模块注册、路由的问题，而是defineAsyncComponent的问题。
+
+```ts
+// Vue 3 核心源码片段
+if (res && (res.__esModule || res[Symbol.toStringTag] === 'Module')) {
+  res = res.default
+}
+```
+
+Vue 3 的 `defineAsyncComponent` 只会对带有 `__esModule: true` 或 `Symbol.toStringTag === 'Module'` 的对象自动解包 `.default`。
+
+当我们使用`@module-federation/runtime` 时，loadRemote返回的往往是一个跨环境包装后的js对象，比如 `{ default: Component, __federation_expose__: ... }`，它**没有** `__esModule` 标记。Vue 不会解包。直接把 `{ default: Component }` 当作一个“组件选项对象”传给了渲染器。因为里面没有 `render` 或 `setup`，Vue 就静默渲染白屏。
+
+因此在 `loader` 里必须直接返回解包后的裸组件：
+
+```ts
+defineAsyncComponent({
+  loader: async () => (await loadExposedComponent(app, app.manifest.exposes.app)).default,
+})
+```
+#### 宿主扩展位设计
+
+参考 VS Code 工作台布局，宿主向微应用开放 4 类共享扩展位，并且**同时支持「清单静态声明（冷启动生效）」与「运行时动态注册」**：
+
+| 扩展位 | 静态声明（`app.manifest.ts`） | 动态 API（`useRemoteHost()`） | 特点 |
+| --- | --- | --- | --- |
+| 左侧导航项 | `nav: { label, icon, section, order }` | `setNavBadge` / `setNavMeta` | `label` 支持多语言映射，无需改宿主 `locales`；不加载 JS 即可渲染 |
+| 左侧上下文侧栏 | `exposes.sidebar` | `registerSlotComponent('sidebar', Comp)` | 仅当前微应用激活时渲染，自动注入同一个 `RemoteHostContext` |
+| 顶部 / 底部固定高度 Dock 栏 | `dockWidgets: [{ id, region, scope, expose }]` | `registerDockWidget(...)` | 顶栏与底栏统一固定高度 `h-7`（28px）；`scope: 'global'` 跨应用常驻（如 Chat「新聊天」、Agent「新建项目」） |
+| 全局设置面板页签 | `settingsTab` + `exposes.settings` | `registerSettingsSection(...)` | 业务配置（`serverUrl`、模型、搜索、轮数）彻底下放到微应用，宿主设置只留通用偏好 |
+
+> **框架克制原则**：既然共享容器已经允许微应用直接注册自己的 Vue 组件，就**不要**再抽象一套「传 JSON 描述按钮 + `onTrigger` 回调」的中间层——组件的外观与点击行为完全由微应用组件自治，宿主只管定高容器、上下文注入与卸载回收。
+
+#### 4. 共享状态 vs 隔离状态、按需 UI 与受控 IPC
+
+一个完整的 `remote-sdk` 必须把以下三条边界封装进标准接口，而不是靠开发者口头约定：
+
+1. **状态边界（`@kiriyama-agent/remote-sdk/state`）**：
+   - 全局状态（主题、语言、字号）统一走 `useSharedState()`（复用 `@agent/app-state` 单例）；
+   - 微应用内部状态统一走 `defineRemoteStore(appId, storeName, setup)`：自动把 Pinia Store ID 命名空间化为 `remote:<appId>:<storeName>` 防止撞名，并登记清理句柄；微应用禁用/卸载/OTA 升级时宿主自动调用 `disposeRemoteStores(appId)` 回收内存。
+2. **可选设计系统（`@kiriyama-agent/remote-sdk/ui`）**：
+   - 作为独立 subpath export 暴露 `@agent/design-system` 并登记 `singleton: true`；
+   - 想保持平台一致视觉的微应用直接引入，想自研 Canvas/WebGL 或自带 UI 库的微应用不引入则**零打包开销**。
+3. **受控 IPC / Node.js 桥接（`host.ipc` + `manifest.permissions`）**：
+   - **严禁向微应用裸露原始 `ipcRenderer`**；
+   - 微应用在 `manifest.permissions` 显式申请白名单能力（`plugin:invoke`、`storage:private`、`dialog:open`、`clipboard`、`shell:open-external`），默认零特权；
+   - 重度 Node.js 业务逻辑统一通过 `host.ipc.invokePluginTool(pluginId, toolName, args)` 委托给 `manifest.dependencies` 中声明的 `runtime: 'node'` 工具插件在主进程隔离执行。
+
+---
+
+### 三、这套扩展架构背后的 5 条设计原则
+
+1. **契约先于实现**：先定 Zod Schema（`manifest.json` / `app.manifest.json`）与 `RemoteHostContext` 接口，再写宿主与打包脚本，前后端与第三方全部对齐同一份类型。
+2. **冷热分离**：导航图标、多语言标题、README、依赖清单在静态清单层就完备，做到「安装即见信息，点开才载代码」。
+3. **跨联邦通信靠 `Symbol.for` 与单例包**：绝对不通过 `host_app/*` 反向导入宿主源码；跨动态 chunk 共享的上下文键（如 `REMOTE_HOST_CONTEXT_KEY`、`@agent/api-client/server-url`、`@agent/fs/provider-state`）一律用 `Symbol.for(...)`。
+4. **权限最小化与读写分离**：工具按 `platforms × appIds` 分流，微应用按 `permissions` 白名单授能，能走只读交付的绝不暴露写入能力。
+5. **升级必须原子、失败必须可回滚**：所有外部制品落地到独立版本目录、经 `sha256` + `guid` + `hostApiVersion` 三重校验后再切指针，配合 `<RemoteBoundary>` 兜底，让扩展系统在真实生产环境中敢随时空中更新。
