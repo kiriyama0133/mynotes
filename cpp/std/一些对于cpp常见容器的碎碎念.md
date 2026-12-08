@@ -141,6 +141,52 @@ struct PointCompare {
 };
 ```
 
+## 针对自定义结构体的fmt特化
+
+就像刚才我们定义的Point一样，我们想要去打印出来它对应的值，我们当然可以直接用模板实现cout的特化，但是呢，fmt才是我们经常使用的字符输出的组件，因此我们可以通过fmt来特化输出格式。
+
+官方给我们的建议是直接特化 `fmt::formatter<Point>` 模板，这是 fmt 官方推荐的方式，通过继承已有的 `formatter<string_view>`，你可以自动获得对齐、宽度等标准格式说明符的支持，只需实现 `format` 方法即可。
+
+>注意，应该在fmt的命名域内特化
+
+
+```cpp
+#include <fmt/format.h>
+
+// 特化必须定义在 fmt 命名空间内
+template <>
+struct fmt::formatter<PointNamespace::Point> : formatter<string_view> {
+    // parse 方法继承自 formatter<string_view>，无需重写
+    auto format(const PointNamespace::Point& p, format_context& ctx) const
+        -> format_context::iterator {
+        return fmt::format_to(ctx.out(), "({}, {})", p.x, p.y);
+    }
+};
+```
+
+如果只是把Point简单地当作字符串输出，不需要复杂格式的字符解析，可以用 `format_as` 更省事。它必须定义在**与 `Point` 相同的命名空间**里：
+
+```cpp
+namespace PointNamespace {
+    auto format_as(const Point& p) {
+        return fmt::format("({}, {})", p.x, p.y);
+    }
+}
+```
+
+这样 `fmt::print("{}", p)` 也能直接工作。但注意：**不要同时提供 `format_as` 和 `formatter` 特化**，两者只能选其一。
+
+之所以要继承 `formatter<string_view>` 的核心目的，是为了直接复用fmt已经为字符串类型写好了的、完整的格式说明符解析逻辑，可以让我们不必为了支持`{:>10}` 这类对齐、宽度控制而自己从头实现一遍解析器。
+
+像我们上面写的特化方法只需要实现format方法，parse方法完全不用管，因为它继承自 `formatter<string_view>`，而 `string_view` 的格式化器已经实现了完整的 `parse`，能识别所有标准的字符串格式说明符。
+
+别人写 `fmt::format("{:>10}", point)` 时，`formatter<Point>` 会自动用继承来的 `parse` 解析 `>10`（右对齐、宽度 10），然后把解析结果传给你的 `format` 方法去输出。
+
+而且有没有发现这个方法要接受一个上下文，返回一个迭代器。因为上下文是fmt库以及c++20在格式化过程中用来传递状态和输出位置的上下文对象，而format方法必须返回迭代器，因为需要告诉调用方写到哪里了，以便后续内容可以从正确位置继续写入。
+
+`format_context` 是 `basic_format_context` 的一个类型别名，专门用于 `char` 类型的格式化输出。本身携带输出迭代器，指向最终结果，比如std::string的当前位置，通过ctx.out()获取；还有格
+式化参数，如果格式字符串引用了其他类型比如 `{0}` 或 `{1}`，可以通过 `ctx.arg(n)` 访问它们。
+
 ## 高性能地使用vector
 
 在高性能场景下，默认应该直接存储结构体本身而不是指针，只有在少数且无法回避的硬需求下，我们才会考虑指针。
@@ -158,6 +204,48 @@ struct PointCompare {
 或者是你的地址稳定性有要求，业务代码持有指向容器内元素的指针或者引用，并且要求这些指针在vector扩容、插入、删除之后依然有效。vector扩容会移动元素地址，而堆上对象的地址不会变。
 
 我们在实际的开发里需要有个性能的权衡，对象如果非常大，移动的成本变得很大的时候，比如说sizeof超过128字节，且移动构造函数不是平凡实现的时候，指针存储的综合开销更能更低，如果对象是平凡可移动的比如纯POD，哪怕很大，直接存储的缓存收益依然覆盖拷贝成本。
+
+对于我来说，我在开发ui组件库的时候，会使用vector存储一个组件的子组件数组，`vector<unique_ptr<Widget>>`在 UI 开发中很常见，主要是为了地址稳定性，子组件的地址不会因为父容器vector扩容而改变，这对依赖指针或引用相互引用的 UI 树至关重要。但在高性能场景下，这种写法确实会带来**缓存不友好**和**指针追逐**的开销。
+
+如果我们考虑组件类型集合是固定的，可以使用std::variant值存储，比如按钮、标签、输入框等固定几种，这是最直接的优化路径。把 `vector<unique_ptr<Widget>>` 换成 `vector<std::variant<Button, Label, InputField, ...>>`。这样每个子组件**直接内联存储在 vector 的连续内存中**，遍历绘制时 CPU 缓存命中率会显著提升，同时消除了每个元素一次堆分配的开销。
+
+### variant优化
+
+variant听起来有点像所谓的基类的意思的了，在容纳多种类型，统一处理这个方向上有点类似i。但是机制和继承组合这一套不一样，你有一个容器，里面可以放`Button`、`Label`、`InputField` 等不同类型，你希望用统一的方式遍历它们、对每种类型做不同处理。
+
+这个金额我们用`Widget*` 基类指针遍历子组件、通过虚函数分派，在**使用意图**上是一样的。
+
+只是继承+虚函数是运行时的，`idget*` 指向的对象具体是什么类型，编译期不知道，运行时通过虚表查找决定调用哪个 `draw()`。
+
+variant是编译器封闭的，`ariant<Button, Label, InputField>` 的类型集合在**编译期就固定了**。它内部有一块足够大的存储（大小等于最大成员，加上一个判别索引），同一时刻只持有其中一种类型。
+
+>但是确实可能比体积大，因为存放智能指针的vector里每个元素8字节，对象在堆上，如果最大组件是200字节，那么vector里每个元素多占200字节。
+
+多态行为通过`std::visit` 配合一个 visitor 来实现，visitor 内部对不同类型的组件做不同处理。
+
+我们确实花了太多的时间来记录variant了，但是这个应该是值的的，这个确实在优化上挺重要的。
+
+visitor是配合variant使用的可调用对象，作用是给定一个variant，可以根据当前实际持有的类型，执行对应的处理逻辑，标准库提供`std::visit(visitor, variant)` 来完成这个分派。最直观的写法就是重载了operator()的struct，或者用c++17的overloaded技巧把多个lambda组合成一个visitor：
+
+```cpp
+// 组合多个 lambda，每个处理一种类型
+template<class... Ts> struct overloaded : Ts... { using Ts::operator()...; };
+template<class... Ts> overloaded(Ts...) -> overloaded<Ts...>;
+
+std::visit(overloaded{
+    [](const Button& b)      { /* 绘制按钮 */ },
+    [](const Label& l)       { /* 绘制标签 */ },
+    [](const InputField& f)  { /* 绘制输入框 */ }
+}, component);
+```
+
+visit会读取variant内部的判别标签，在编译期生成一个switch式的分派，跳转到对应的lambda执行，这和虚函数调用在效果上是相似的，但是机制不同，因为虚函数是运行时再去查虚表，有间接跳转开销，但是类型集合开放。visit的分派逻辑在编译器生成，通常是可以吃到编译器的优化的，可以优化成跳转表甚至内联，没有虚表查找开销，但是类型集合封闭。
+
+visitor还有一个特性，它会强制你处理所有类型，如果你的variant有三种类型，但是visitor只写两种`operator()`，编译会直接报错。
+
+代价是：`variant` 的大小等于最大成员的大小，如果某个组件类型特别大，会浪费一些空间。新增组件类型需要修改 variant 的类型列表和所有 visitor，扩展性不如继承体系灵活，如果控件类型相对固定的化，这个代价还是值得。
+
+如果需要保留多态和地址稳定性，可以用对象池管理指针，如果你需要动态增删组件、且组件类型是开放的，可以随时派生新的Widget，那么`unique_ptr` 的间接层无法完全消除，但可以优化**分配开销**。
 
 ### 平凡可移动
 
