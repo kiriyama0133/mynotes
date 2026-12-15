@@ -105,4 +105,72 @@ webContents:窗口的web内容，可以`send`、`openDevTools`
 
 preload脚本是渲染进程启动前，DOM加载前执行，能够访问`contextBridge`、`ipcRenderer`、部分 Node API。
 
-继续更新
+## 子进程
+
+如果我们想要创建一个带有nodejs运行时和MessagePort的子进程，作为electron主进程里`child_process.fork` 的替代方案，我们可以使用utilityProcess 这个electron的api。
+
+在纯nodejs环境里，实现worker/work runner多进程的标准是node的内置模块，这里则可以用这个，它是electron针对自身多进程架构提供的能力，可以方便我们在electron环境里把重活给挪出主进程，同时走 Chromium 的 `MessagePort` 通信机制。
+
+>如果你的项目脱离了 Electron（比如纯后端服务、CLI 工具或本地 Node 守护进程），代码里直接用 `utilityProcess` 会找不到模块；此时应该回到 Node.js 原生模块或成熟的进程/任务队列库。
+
+我们拿矩阵乘法耗时来说，单进程通常会卡出主事件循环，我们可以把它给丢到Work Runner 可以保持主进程响应：
+
+```js
+function multiplyMatrices(size, aFlat, bFlat) {
+  const cFlat = new Float64Array(size * size);
+  for (let i = 0; i < size; i++) {
+    const r = i * size;
+    for (let k = 0; k < size; k++) {
+      const av = aFlat[r + k];
+      const br = k * size;
+      for (let j = 0; j < size; j++) {
+        cFlat[r + j] += av * bFlat[br + j];
+      }
+    }
+  }
+  return cFlat;
+}
+
+process.parentPort.on('message', (event) => {
+  const { size, aBuffer, bBuffer } = event.data;
+  const start = performance.now();
+  const c = multiplyMatrices(size, new Float64Array(aBuffer), new Float64Array(bBuffer));
+  const elapsedMs = (performance.now() - start).toFixed(1);
+
+  event.ports[0]?.postMessage(
+    { elapsedMs, cBuffer: c.buffer },
+    [c.buffer]
+  );
+});
+```
+
+主进程里：
+
+```js
+const { app, utilityProcess, MessageChannelMain } = require('electron');
+const path = require('node:path');
+
+app.whenReady().then(() => {
+  const child = utilityProcess.fork(path.join(__dirname, 'matrix_utility.js'));
+  const { port1, port2 } = new MessageChannelMain();
+
+  const size = 1000;
+  const a = new Float64Array(size * size).fill(1.5);
+  const b = new Float64Array(size * size).fill(2.0);
+
+  port1.on('message', (ev) => {
+    const out = new Float64Array(ev.data.cBuffer);
+    console.log(`Electron utilityProcess 完成，耗时 ${ev.data.elapsedMs} ms，c[0]=${out[0]}`);
+    port1.close();
+  });
+  port1.start();
+
+  child.postMessage(
+    { size, aBuffer: a.buffer, bBuffer: b.buffer },
+    [port2, a.buffer, b.buffer]
+  );
+});
+```
+
+>JS 写三层循环算大矩阵毕竟偏慢，真要在生产环境做重型矩阵运算，通常会把算子下沉到 **N-API / C++ / Rust**（比如 Eigen、BLAS）
+
