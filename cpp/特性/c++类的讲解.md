@@ -119,13 +119,13 @@ private:
     std::string _name;
 
 public:
-    // 1. 默认构造函数 (Default Constructor)
+    // 默认构造函数 (Default Constructor)
     Logger() {
         _id = 0;
         _name = "Default";
     }
 
-    // 2. 有参构造函数 (Parameterized Constructor)
+    // 有参构造函数 (Parameterized Constructor)
     Logger(int id, std::string name) {
         _id = id;
         _name = name;
@@ -268,8 +268,6 @@ public:
     Logger(Logger&& other) noexcept; 
 };
 ```
-
-
 
 ## 访问符号的区别
 

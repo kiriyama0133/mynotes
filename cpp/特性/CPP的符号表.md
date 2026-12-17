@@ -185,7 +185,7 @@ Release模式下，这些填充和检查都会被移除，因为会影响性能�
 
 哦对了，这个不是msvc的独有行为，gcc和clang都支持类似的功能，但是需要主动通过编译选项来开始，而不是默认，GCC 和 Clang 都提供了 `-ftrivial-auto-var-init=` 选项，可以指定使用 `zero`（全零）或 `pattern`（特定模式，如 `0xAA`）来初始化未显式初始化的自动变量。
 
-在 Linux 内核这类强调安全的项目中，Clang 可能会默认启用 `-ftrivial-auto-var-init=pattern` 选项[](https://cgit.freebsd.org/src/commit/tests?h=vendor/openzfs/master&id=d0aa9dbccfb06778ca336732ee4e627f50475ad3)。此外，Clang 对**未初始化变量的使用检测也更为积极**，例如会对 `int i = i;` 这种自我初始化写法直接报错[](https://inbox.sourceware.org/gcc/CAF1jjLuKQPQ69+t=Vb7XLpY7Drvp9FYgrEV402Nvw8=2JVqzHQ@mail.gmail.com/T/)。
+在 Linux 内核这类强调安全的项目中，Clang 可能会默认启用 `-ftrivial-auto-var-init=pattern` 选项[文档](https://cgit.freebsd.org/src/commit/tests?h=vendor/openzfs/master&id=d0aa9dbccfb06778ca336732ee4e627f50475ad3)。此外，Clang 对**未初始化变量的使用检测也更为积极**，例如会对 `int i = i;` 这种自我初始化写法直接报错[文档](https://inbox.sourceware.org/gcc/CAF1jjLuKQPQ69+t=Vb7XLpY7Drvp9FYgrEV402Nvw8=2JVqzHQ@mail.gmail.com/T/)。
 
 
 

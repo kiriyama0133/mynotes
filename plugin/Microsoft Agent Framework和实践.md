@@ -74,7 +74,7 @@ provider一般提供了多项托管工具，可在模型侧执行，只需要我
 
 ### 什么时候应该使用
 
-判断的重点是能力归属问题，如果需要阅读数据库、拿到当前登录用户，写会话表，需要使用内部工具的话，MCP化会让我们多写一层协议，丢掉DI上下文， 要操作文件系统、浏览器、GitHub、Figma、别人的 SaaS → MCP。你已经有的东西不用重写，直接接现成服务。
+判断的重点是能力归属问题，如果需要阅读数据库、拿到当前登录用户，写会话表，需要使用内部工具的话，MCP化会让我们多写一层协议，丢掉DI上下文， 要操作文件系统、浏览器、GitHub、Figma、别人的 SaaS → MCP。已经有的东西不用重写，直接接现成服务。
 
 ### json-rpc
 
@@ -172,3 +172,510 @@ json没有id字段，服务端不得回复，这个是2.0与1.0的差异，1.0�
 
 但是一般不会去动第三层，因为 Bing Search API 已经在 2025-08-11 被微软彻底下线，Google CSE 也对新客户关闭了；所以现在业内没有任何人自建这一层，大家都是调用别人的搜索 API。这是 2026 年的常识，并不算放弃难度。
 
+## 将流式对话回合包装为可订阅事件流
+
+把一轮的会话回合包装为可订阅的事件流，`IAsyncEnumerable<ChatStreamEvent>`，同时在模型调用、工具执行、上下文裁剪和持久化环节来控制，能够限长、增加容错。这种写法在工业界里是主流做法，单次回合或者叫做Turn包装为统一、强类型的可订阅事件流、SSE流、Async Iterator，本质上就是把黑盒的请求、响应拆成了可观测、可拦截、可控的状态事件流。
+
+这个过程也是为了更好地和前端交互，我们在常见的agent工具里可以看到ReAct循环的细节，执行包含了思考——调用工具——工具返回——正式回复——用量/完成/错误。事件流可以让前端或者调用方能够实时渲染中间过程。
+
+并且这种设计模型可以在事件流与底层客户端/Tool的包装之间，做token预算熔断、敏感内容和工具参数的审计，结果截断和耗时统计，避免把这些横切关注点塞进业务提示词或主循环里。
+
+通过CancellationToken或者异步流取消，用户在点击停止的时候也可以沿着调用链向下传播来来种植模型请求或者在执行的工具。能够统一背压与取消传播。
+
+流结束后再统一落库，发通知或者触发后续的工作流，执行器本身只需要专注产出事件。
+
+
+```cs
+public async IAsyncEnumerable<ChatStreamEvent> RunAsync(
+	PreparedChatTurn turn,
+	[EnumeratorCancellation] CancellationToken cancellationToken = default,
+	int? requestedMaxContextTokens = null)
+{
+	var channel = Channel.CreateUnbounded<ChatStreamEvent>(new UnboundedChannelOptions
+	{
+		SingleReader = true,
+		SingleWriter = false
+	});
+
+	var producer = ProduceAsync(turn, requestedMaxContextTokens, channel.Writer, cancellationToken);
+
+	await foreach (var evt in channel.Reader.ReadAllAsync(cancellationToken))
+	{
+		yield return evt;
+	}
+
+	await producer;
+}
+```
+
+ `[EnumeratorCancellation] CancellationToken cancellationToken = default,` 是8.0引入的一个特性，专门用在`async IAsyncEnumerable<T>` 异步流方法的 `CancellationToken` 参数上。
+能够把外部传给`await foreach (... .WithCancellation(ct))`的取消令牌，合并绑定到当前异步迭代器方法自身`CancellationToken`的参数上。
+
+### 读取流
+
+并且能使用yield return也是因为`IAsyncEnumerable<ChatStreamEvent>`，8.0引入的异步迭代器，允许方法里同时出现await 和 yield return
+
+
+```cs
+var producer = ProduceAsync(turn, requestedMaxContextTokens, channel.Writer, cancellationToken);
+
+await foreach (var evt in channel.Reader.ReadAllAsync(cancellationToken))
+{
+    yield return evt;
+}
+
+await producer;
+```
+
+我们启动后台生产者，`ProduceAsync(...)` 一开始就被调用，返回一个 `Task`（存在 `producer` 变量里），在后台往 `channel.Writer` 写事件。
+
+然后消费者会拉取事件，`ReadAllAsync(cancellationToken)` 从 `channel.Reader` 异步读取事件，没有则异步挂起并等待`ProduceAsync` 往 `channel.Writer` 写入新事件或者调用`TryComplete()` 结束通道
+
+当我们执行`yield return evt` 的时候我们就会暂停并交出控制权，一旦拿到了一个evt，`yield return evt` 会把它作为当前异步流的一项发给外面的调用方，它的调用方可以是sse的响应，可以是ui的订阅者，同时暂停RunAsync自己的执行状态，等外部处理完这一条、准备要下一条的时候再恢复。
+
+当 `ProduceAsync` 的 `finally` 执行 `writer.TryComplete()` 且通道里剩余事件都被读完后，`await foreach` 结束循环。
+
+```cs
+var channel = Channel.CreateUnbounded<ChatStreamEvent>(new UnboundedChannelOptions
+{
+	SingleReader = true,
+	SingleWriter = false
+});
+```
+
+我们需要定义一个无界异步通道，用来在后台生产事件和前台异步流消费事件之间做解耦与缓冲传递，我们知道`Channel<T>` 属于 `System.Threading.Channels`，是 .NET 中专门为**生产者-消费者异步模式**设计的队列原语。
+
+### 异步通信之channel
+
+传统的 `Queue<T>` 加锁、手写 `SemaphoreSlim` 或 `TaskCompletionSource` 相比，有async await友好，写入方可以直接`await writer.WriteAsync(...)`，读取可以直接`await reader.ReadAsync(...)` 或 `reader.ReadAllAsync(...)`，等待时不会阻塞线程池线程，且内部线程安全，能够很好处理多线程/多异步任务并发读写的同步细节。
+
+我们用 SingleReader = true 来设置通道运行的时候是单消费者读取的，开启这个提示可以让内部优化某些读取路径，但前提是确实只有一个读取者并发读。
+
+SingleWriter = false 设置是多写入写或者可能并发写入，如果未来有多个并发任务同时往 `channel.Writer` 写事件，它不会按“单写者无锁假设”去优化，避免竞态问题。
+
+这种方式我们就可以实现：
+
+写入端交给后台的 `ProduceAsync(...)`。模型流输出文本、思考片段、调用工具或出错时，往 `writer` 写 `ChatStreamEvent`；最后在 `finally` 里调用 `writer.TryComplete()` 告诉下游“不会再有新事件了”。
+
+读取端留在 `RunAsync` 里，通过 `channel.Reader.ReadAllAsync(cancellationToken)` 边读边 `yield return evt`，把事件实时吐给外面的调用方。
+
+### 写入流
+
+ProduceAsync是整个事件流的后台生产者或者叫做写入端，接受`ChannelWriter<ChatStreamEvent> writer`，在单次对话回合（Turn）的各个阶段按顺序往通道里写入事件，最后在 `finally` 中关闭写入端。
+
+
+```cs
+private async Task ProduceAsync(
+	PreparedChatTurn turn,
+	int? requestedMaxContextTokens,
+	ChannelWriter<ChatStreamEvent> writer,
+	CancellationToken cancellationToken)
+{
+	try
+	{
+		var config = aiSettings.Current;
+		var rawClient = clientProvider.CreateClient(config);
+		var model = config.ModelId;
+		var adapter = clientProvider.ResolveAdapter(config.Endpoint, model);
+		var effectiveBudget = requestedMaxContextTokens is > 0
+			? requestedMaxContextTokens
+			: adapter.InputTokenBudget is > 0
+				? adapter.InputTokenBudget
+				: null;
+		var state = new TurnExecutionState(adapter, effectiveBudget);
+
+		var trimmed = ChatContextWindow.Trim(BuildMessages(turn.Messages), effectiveBudget);
+		await writer.WriteAsync(
+			ChatStreamEvents.TurnStarted(model, trimmed.EstimatedTokens, effectiveBudget, trimmed.DroppedMessages),
+			cancellationToken);
+
+		var wrappedTools = _tools
+			.Where(t => t.IsAvailable)
+			.Select(t => t.Definition)
+			.OfType<AIFunction>()
+			.Select(fn => (AITool)new TracingServerAIFunction(fn, writer, state, logger))
+			.ToList();
+
+		var adapterClient = new TracingStreamChatClient(rawClient, state, writer);
+		var invokingClient = new ChatClientBuilder(adapterClient)
+			.UseFunctionInvocation(loggerFactory: null, configure: fic =>
+			{
+				fic.MaximumIterationsPerRequest = MaxChatRounds;
+				fic.AllowConcurrentInvocation = false;
+			})
+			.Build();
+
+		var agent = new ChatClientAgent(
+			invokingClient,
+			new ChatClientAgentOptions
+			{
+				Name = "MafChatAgent",
+				Description = "Microsoft Agent Framework conversational assistant",
+				UseProvidedChatClientAsIs = true,
+				ChatOptions = new ChatOptions
+				{
+					MaxOutputTokens = adapter.MaxOutputTokens,
+					Tools = wrappedTools.Count > 0 ? wrappedTools : null
+				}
+			});
+
+		var stopwatch = Stopwatch.StartNew();
+		await foreach (var update in agent.RunStreamingAsync(trimmed.Messages, cancellationToken: cancellationToken))
+		{
+			if (!string.IsNullOrEmpty(update.Text))
+			{
+				state.Answer.Append(update.Text);
+				await writer.WriteAsync(ChatStreamEvents.MessageDelta(update.Text), cancellationToken);
+			}
+		}
+
+		stopwatch.Stop();
+		if (!state.AbortedWithError)
+		{
+			await writer.WriteAsync(ChatStreamEvents.TurnFinished(stopwatch.ElapsedMilliseconds), cancellationToken);
+		}
+
+		var question = turn.Messages.LastOrDefault(m => string.Equals(m.Role, "user", StringComparison.OrdinalIgnoreCase));
+		var persistError = await TryPersistAsync(new ChatTurnPersistRecord(
+			turn.ConversationId,
+			model,
+			question?.Text ?? string.Empty,
+			state.Answer.ToString(),
+			state.Steps,
+			state.TotalUsage.IsEmpty ? null : state.TotalUsage,
+			question?.Attachments), cancellationToken);
+
+		if (persistError is not null)
+		{
+			await writer.WriteAsync(ChatStreamEvents.Error("database_error", persistError), cancellationToken);
+		}
+		else
+		{
+			await writer.WriteAsync(ChatStreamEvents.ConversationsChanged(), cancellationToken);
+		}
+	}
+	finally
+	{
+		writer.TryComplete();
+	}
+}
+```
+
+这里是执行流程的核心流程，我们想要去主动控制token限流、做上下文裁切再写入Turn内都要在这里去实现，因此我们需要去初始化配置：
+
+```cs
+var config = aiSettings.Current;
+var rawClient = clientProvider.CreateClient(config);
+var model = config.ModelId;
+var adapter = clientProvider.ResolveAdapter(config.Endpoint, model);
+var effectiveBudget = requestedMaxContextTokens is > 0
+	? requestedMaxContextTokens
+	: adapter.InputTokenBudget is > 0
+		? adapter.InputTokenBudget
+		: null;
+var state = new TurnExecutionState(adapter, effectiveBudget);
+
+var trimmed = ChatContextWindow.Trim(BuildMessages(turn.Messages), effectiveBudget);
+```
+这里也把上下文裁切给做了，用 `ChatContextWindow.Trim(...)` 裁剪历史消息，拿到裁剪后的消息列表和估算统计（`EstimatedTokens`、`DroppedMessages`）。
+
+立刻写入 `TurnStarted` 事件，让上游/前端知道回合已开始、使用的是哪个模型以及上下文估算与裁剪情况：
+
+```cs
+await writer.WriteAsync(
+	ChatStreamEvents.TurnStarted(model, trimmed.EstimatedTokens, effectiveBudget, trimmed.DroppedMessages),
+	cancellationToken);
+```
+
+接下来我们使用组装装饰器链模式和Agent，流式写入正文的增量，可用且属于 `AIFunction` 的工具包装成 `TracingServerAIFunction`，把 `rawClient` 包装成 `TracingStreamChatClient`，再叠上 `UseFunctionInvocation`（最多 `MaxChatRounds = 4` 轮，串行执行工具）。
+
+### 追踪工具调用
+
+这里可以看看我做的TracingServerAIFunction的包装：
+
+```cs
+private sealed class TracingServerAIFunction(
+	AIFunction inner,
+	ChannelWriter<ChatStreamEvent> writer,
+	TurnExecutionState state,
+	ILogger logger) : DelegatingAIFunction(inner)
+{
+	protected override async ValueTask<object?> InvokeCoreAsync(
+		AIFunctionArguments arguments,
+		CancellationToken cancellationToken)
+	{
+		var callId = FunctionInvokingChatClient.CurrentContext?.CallContent.CallId ?? Guid.NewGuid().ToString("N");
+		var argsJson = arguments.Count > 0
+			? JsonSerializer.SerializeToElement(arguments, WireOptions)
+			: (JsonElement?)null;
+
+		await writer.WriteAsync(ChatStreamEvents.ToolCall(callId, Name, argsJson), cancellationToken);
+		var sw = Stopwatch.StartNew();
+		try
+		{
+			var raw = await base.InvokeCoreAsync(arguments, cancellationToken);
+			var text = raw switch
+			{
+				null => string.Empty,
+				string str => str,
+				_ => JsonSerializer.Serialize(raw, WireOptions)
+			};
+			var clipped = Clip(text);
+			await writer.WriteAsync(ChatStreamEvents.ToolResult(callId, Name, clipped, sw.ElapsedMilliseconds, false), cancellationToken);
+			state.Steps.Add(new ChatTraceStep("tool", null, Name, argsJson, clipped, sw.ElapsedMilliseconds, false));
+			return clipped;
+		}
+		catch (OperationCanceledException)
+		{
+			throw;
+		}
+		catch (Exception ex)
+		{
+			logger.LogWarning(ex, "Server tool {ToolName} failed", Name);
+			var clipped = Clip(ex.Message);
+			await writer.WriteAsync(ChatStreamEvents.ToolResult(callId, Name, clipped, sw.ElapsedMilliseconds, true), cancellationToken);
+			state.Steps.Add(new ChatTraceStep("tool", null, Name, argsJson, clipped, sw.ElapsedMilliseconds, true));
+			return clipped;
+		}
+	}
+}
+```
+
+我把写流式事件、打点耗时、截断结果、记录轨迹、吞掉普通异常这些横切面逻辑从工具里抽离，由外层的装饰器模式来接管了，因为如果让每个工具自己去拿 `ChannelWriter` 写事件，工具就会和流式协议、事件类型、日志和落库结构强耦合，以后每写一个新工具都要重复写一堆样板代码，还容易漏发事件或格式不一致。
+
+这样具体的服务端工具（`IServerTool` / `AIFunction`）只关心“输入什么参数、查出/算出什么结果”，不需要知道 `ChannelWriter`、`ChatStreamEvent` 或 `TurnExecutionState` 的存在。
+
+所有的工具都可以获得我们刚才说的事件格式、耗时统计、输出长度上限和错误兜底，不会出现 A 工具发了 `ToolResult`、B 工具忘了发的分裂情况。
+
+以后如果还想做权限校验、参数脱敏、超时控制等，直接改装饰器就可以，可以做到一个很不错的通用。
+
+### 追踪ai客户端
+
+我们还需要一个装饰器来管理每次真正向模型发起流式请求前后，接管上下文预算的检查/裁剪，并把模型流里的思考过程和token usage给拆出来变成事件和轨迹记录，把 ChatResponseUpdate 给传递给上层：
+
+```cs
+private sealed class TracingStreamChatClient(
+	IChatClient innerClient,
+	TurnExecutionState state,
+	ChannelWriter<ChatStreamEvent> writer) : DelegatingChatClient(innerClient)
+{
+	public override async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
+		IEnumerable<ChatMessage> messages,
+		ChatOptions? options = null,
+		[EnumeratorCancellation] CancellationToken cancellationToken = default)
+	{
+		var round = state.Round++;
+		var trimmed = ChatContextWindow.Trim(messages.ToList(), state.InputTokenBudget).Messages;
+		if (state.InputTokenBudget is > 0)
+		{
+			var estimated = TokenEstimator.Estimate(trimmed);
+			if (estimated > state.InputTokenBudget.Value)
+			{
+				state.AbortedWithError = true;
+				await writer.WriteAsync(
+					ChatStreamEvents.Error("context_budget_exceeded", $"本轮上下文约 {estimated} token，超出你设置的 {state.InputTokenBudget.Value} 预算上限"),
+					cancellationToken);
+				yield break;
+			}
+		}
+
+		var thought = new StringBuilder();
+		var thoughtStarted = false;
+		TokenUsage? roundUsage = null;
+
+		await foreach (var update in InnerClient.GetStreamingResponseAsync(trimmed, options, cancellationToken))
+		{
+			foreach (var part in update.Contents)
+			{
+				if (part is TextReasoningContent reasoningPart && !string.IsNullOrEmpty(reasoningPart.Text))
+				{
+					thought.Append(reasoningPart.Text);
+					await writer.WriteAsync(
+						thoughtStarted
+							? ChatStreamEvents.ThoughtDelta(reasoningPart.Text)
+							: ChatStreamEvents.ThoughtStart(reasoningPart.Text),
+						cancellationToken);
+					thoughtStarted = true;
+				}
+				else if (part is UsageContent { Details: { } details })
+				{
+					roundUsage = new TokenUsage(
+						(int)(details.InputTokenCount ?? 0),
+						(int)(details.OutputTokenCount ?? 0),
+						(int)(details.CachedInputTokenCount ?? 0),
+						(int)(details.ReasoningTokenCount ?? 0));
+				}
+			}
+
+			yield return update;
+		}
+
+		if (thought.Length > 0)
+		{
+			state.Steps.Add(new ChatTraceStep("thought", thought.ToString(), null, null, null, 0, false));
+		}
+
+		if (roundUsage is not null)
+		{
+			state.TotalUsage = state.TotalUsage.Add(roundUsage);
+			await writer.WriteAsync(ChatStreamEvents.Usage(round, roundUsage), cancellationToken);
+		}
+	}
+}
+```
+
+用这个seal类监管模型的推理流，因为它处在 `UseFunctionInvocation` 下面、紧挨着 `InnerClient`，因此每一次工具调用后触发新一轮的模型推理都会经过这里（这就是为什么它要维护 `round = state.Round++`）。
+
+除了轮次的技术，还会有上下文裁剪，和token预算的熔断，先用 `ChatContextWindow.Trim(...)` 对本轮传入的 `messages` 做一次裁剪，如果设置了 `state.InputTokenBudget`（大于 0），就用 `TokenEstimator.Estimate(trimmed)` 估算裁剪后的 Token 数；**一旦超出预算上限**：
+
+在遍历 `InnerClient.GetStreamingResponseAsync(trimmed, options, cancellationToken)` 返回的每个 `update` 时：
+
+- **遇到 `TextReasoningContent`（思考/推理文本）**：
+    
+    - 拼进局部 `thought`（`StringBuilder`）。
+        
+    - 第一次出现发 `ThoughtStart`，后续片段发 `ThoughtDelta`，让前端能实时看到模型的思考过程。
+        
+- **遇到 `UsageContent`（用量统计）**：
+    
+    - 提取输入 Token、输出 Token、缓存命中输入 Token、推理 Token，构造本轮的 `roundUsage`（`TokenUsage`）。
+        
+- **透传 `update`**：
+    
+    - `yield return update;` 把原始流块继续往上交（交给 `UseFunctionInvocation` 处理工具调用请求，或交给 `ChatClientAgent` 产出正文 `update.Text`）。
+
+
+```cs
+
+var wrappedTools = _tools
+	.Where(t => t.IsAvailable)
+	.Select(t => t.Definition)
+	.OfType<AIFunction>()
+	.Select(fn => (AITool)new TracingServerAIFunction(fn, writer, state, logger))
+	.ToList();
+
+var adapterClient = new TracingStreamChatClient(rawClient, state, writer);
+var invokingClient = new ChatClientBuilder(adapterClient)
+	.UseFunctionInvocation(loggerFactory: null, configure: fic =>
+	{
+		fic.MaximumIterationsPerRequest = MaxChatRounds;
+		fic.AllowConcurrentInvocation = false;
+	})
+	.Build();
+```
+
+
+因此依靠这种设计，我们把包工具和包流式客户端这种方式，工具调用相关内容和上下文裁切管理等业务逻辑给包装出去了。
+
+这里的 AllowConcurrentInvocation 配置项是`FunctionInvokingChatClient`（由 `UseFunctionInvocation` 启用的自动工具调用中间件）上的布尔配置项，用于控制当模型在同一轮返回多个工具调用请求的时候，这些工具函数是逐个串行执行还是并发同时执行，这里我们设置的是串行非并行。
+
+然后我们把拼装好的客户端中间件链和包装后的工具链表移交给MAF的ChatClientAgent，实例化一个可驱动的流式对话的Agent对象：
+
+```cs
+var agent = new ChatClientAgent(
+	invokingClient,
+	new ChatClientAgentOptions
+	{
+		Name = "MafChatAgent",
+		Description = "Microsoft Agent Framework conversational assistant",
+		UseProvidedChatClientAsIs = true,
+		ChatOptions = new ChatOptions
+		{
+			MaxOutputTokens = adapter.MaxOutputTokens,
+			Tools = wrappedTools.Count > 0 ? wrappedTools : null
+		}
+	});
+```
+
+经过了我们的包装，invokingClient 已经具备了自动多轮工具调用循、串行执行。内层经过 `TracingStreamChatClient` 和 `rawClient` 负责上下文预算检查、思考/用量事件上报与实际模型通信。
+
+ChatClientAgentOptions配置项可以配置Agent的标识名称、说明，仅用于框架内部的标识、日志和可观测性/多Agent协作场景。
+
+UseProvidedChatClientAsIs = true 让框架直接使用传入的`invokingClient` 原样实例，不要在内部再额外套一层默认的中间件或修改它的客户端管线。这样可以保证你设定的 `UseFunctionInvocation` 参数、`TracingStreamChatClient` 的包装顺序和状态引用完全按预期生效。
+
+ChatOptions 是单次请求级别的模型调用选项，`MaxOutputTokens = adapter.MaxOutputTokens`：限制单次模型输出的最大 Token 数，由当前模型/端点对应的 `ProviderAdapter` 决定，`Tools = wrappedTools.Count > 0 ? wrappedTools : null`：把包装好的 `TracingServerAIFunction` 列表挂载给模型；如果没有可用工具则传 `null`，避免传入空工具集合。
+
+
+### 开始启动一轮流式对话执行
+
+到了这一步，就是真正开始了：
+
+```cs
+var stopwatch = Stopwatch.StartNew();
+		await foreach (var update in agent.RunStreamingAsync(trimmed.Messages, cancellationToken: cancellationToken))
+		{
+			if (!string.IsNullOrEmpty(update.Text))
+			{
+				state.Answer.Append(update.Text);
+				await writer.WriteAsync(ChatStreamEvents.MessageDelta(update.Text), cancellationToken);
+			}
+		}
+
+		stopwatch.Stop();
+		if (!state.AbortedWithError)
+		{
+			await writer.WriteAsync(ChatStreamEvents.TurnFinished(stopwatch.ElapsedMilliseconds), cancellationToken);
+		}
+```
+
+`var stopwatch = Stopwatch.StartNew();` 我们从调用 `agent.RunStreamingAsync` 这一刻开始计时，用来统计整个回合流式阶段的总耗时（单位是毫秒）。
+
+把每次经过上下文裁切的消息`trimmed.Messages` 交给 `agent`，开始异步拉取流式更新update。
+
+如果这轮触发了工具调用，`UseFunctionInvocation` 会在底层自动完成“调工具 → 把结果喂回模型 → 继续吐回复”的多轮交互，外层循环持续接收后续流块。
+
+```cs
+if (!string.IsNullOrEmpty(update.Text))
+{
+    state.Answer.Append(update.Text);
+    await writer.WriteAsync(ChatStreamEvents.MessageDelta(update.Text), cancellationToken);
+}
+```
+
+把每一小段正文 `update.Text` 追加到 `state.Answer`（`StringBuilder`），等整轮流结束时，`state.Answer.ToString()` 就是完整回答，方便后面写入数据库持久化。
+
+立刻往 `writer` 写一条 `MessageDelta(update.Text)` 事件，让下游（如 SSE/WebSocket 或前端 UI）能逐字/逐块看到回复内容。
+
+>_顺带一提_：思考内容（`TextReasoningContent`）和每轮 `UsageContent` 已经在更内层的 `TracingStreamChatClient` 里处理并写事件了，这里只专注正文 `update.Text`。
+
+停止计时之后，按是否出错来决定发不发TurnFinished：
+
+```cs
+stopwatch.Stop();
+if (!state.AbortedWithError)
+{
+    await writer.WriteAsync(ChatStreamEvents.TurnFinished(stopwatch.ElapsedMilliseconds), cancellationToken);
+}
+```
+流结束后停表，拿到 `stopwatch.ElapsedMilliseconds`，只有当 `state.AbortedWithError` 为 `false` 时才发 `TurnFinished`；如果前面因为上下文超预算（`context_budget_exceeded`）把 `AbortedWithError` 设成了 `true`，这里就跳过 `TurnFinished`，避免错误中止后还发一个“正常完成”。
+
+这段跑完之后，`ProduceAsync` 就会拿 `state.Answer.ToString()`、`state.Steps`、`state.TotalUsage` 等数据去调用 `TryPersistAsync` 落库，并根据落库结果发 `Error("database_error", ...)` 或 `ConversationsChanged`，最后在 `finally` 里调 `writer.TryComplete()` 关闭通道。
+
+```cs
+var question = turn.Messages.LastOrDefault(m => string.Equals(m.Role, "user", StringComparison.OrdinalIgnoreCase));
+		var persistError = await TryPersistAsync(new ChatTurnPersistRecord(
+			turn.ConversationId,
+			model,
+			question?.Text ?? string.Empty,
+			state.Answer.ToString(),
+			state.Steps,
+			state.TotalUsage.IsEmpty ? null : state.TotalUsage,
+			question?.Attachments), cancellationToken);
+
+		if (persistError is not null)
+		{
+			await writer.WriteAsync(ChatStreamEvents.Error("database_error", persistError), cancellationToken);
+		}
+		else
+		{
+			await writer.WriteAsync(ChatStreamEvents.ConversationsChanged(), cancellationToken);
+		}
+	}
+	finally
+	{
+		writer.TryComplete();
+	}
+}
+```
+
+到这里为止我们就彻底梳理了一遍基本的从agent配置到上下文管理、限流、窗口裁切等等管理办法再到agent客户端创建，如何用异步流通信的办法来拆分writer和reader来实现我们的流客户端，并给上层应用使用，再往后我就会从大名鼎鼎的human in the loop 和Plan mod讲解。
