@@ -526,7 +526,7 @@ private sealed class TracingStreamChatClient(
 
 用这个seal类监管模型的推理流，因为它处在 `UseFunctionInvocation` 下面、紧挨着 `InnerClient`，因此每一次工具调用后触发新一轮的模型推理都会经过这里（这就是为什么它要维护 `round = state.Round++`）。
 
-除了轮次的技术，还会有上下文裁剪，和token预算的熔断，先用 `ChatContextWindow.Trim(...)` 对本轮传入的 `messages` 做一次裁剪，如果设置了 `state.InputTokenBudget`（大于 0），就用 `TokenEstimator.Estimate(trimmed)` 估算裁剪后的 Token 数；**一旦超出预算上限**：
+除了轮次的技术，还会有上下文裁剪，和token预算的熔断，先用 `ChatContextWindow.Trim(...)` 对本轮传入的 `messages` 做一次裁剪，如果设置了 `state.InputTokenBudget`（大于 0），就用 `TokenEstimator.Estimate(trimmed)` 估算裁剪后的 Token 数，一旦超出预算上限：
 
 在遍历 `InnerClient.GetStreamingResponseAsync(trimmed, options, cancellationToken)` 返回的每个 `update` 时：
 
@@ -535,11 +535,11 @@ private sealed class TracingStreamChatClient(
     - 拼进局部 `thought`（`StringBuilder`）。
         
     - 第一次出现发 `ThoughtStart`，后续片段发 `ThoughtDelta`，让前端能实时看到模型的思考过程。
-        
+    
 - **遇到 `UsageContent`（用量统计）**：
     
     - 提取输入 Token、输出 Token、缓存命中输入 Token、推理 Token，构造本轮的 `roundUsage`（`TokenUsage`）。
-        
+    
 - **透传 `update`**：
     
     - `yield return update;` 把原始流块继续往上交（交给 `UseFunctionInvocation` 处理工具调用请求，或交给 `ChatClientAgent` 产出正文 `update.Text`）。
@@ -679,3 +679,298 @@ var question = turn.Messages.LastOrDefault(m => string.Equals(m.Role, "user", St
 ```
 
 到这里为止我们就彻底梳理了一遍基本的从agent配置到上下文管理、限流、窗口裁切等等管理办法再到agent客户端创建，如何用异步流通信的办法来拆分writer和reader来实现我们的流客户端，并给上层应用使用，再往后我就会从大名鼎鼎的human in the loop 和Plan mod讲解。
+
+## Human In the Loop
+
+Plan模式是一种行为范式，先只读探索生成计划 → 人工确认 → 再执行。
+
+Workflow/图模型是实现这种范式的一种编排机制。如果去掉MAF的代码之后，本质就是三个计算/控制原语：
+
+
+```
+T1(只读上下文)            → Plan 数据
+P(挂起，等外部 Decision)  → Decision 数据
+T2(上下文 + Plan + Decision) → 副作用 + 文本
+```
+
+节点靠消息类型和边来触发，数据沿着边流动；计划内容是运行时数据，驱动Executor的行为。但是图拓扑本身不是数据驱动的，三个节点、两条边是编译器写死的，Planner 生成的 steps/options不会动态、生成新节点或者新边，只是塞进Prompt 和 DTO。
+
+不能用流程图来表达这个计算模型，因为它没有条件菱形、没有转移表；因此是数据流图，而非控制流流程图。
+
+Microsoft.Agents.AI.Workflows能够为我们提高有向图编排WorkflowBuilder和请求端口挂起的原语： `RequestPort<TReq, TRes>`和工具物理隔离配合跨进程TaskCompletionSource 完成的，因此实现难度可以说不大。
+
+这是 MAF 对 executor 节点的约定：
+
+| 参数                         | 含义                | 这里怎么用                                         |
+| -------------------------- | ----------------- | --------------------------------------------- |
+| `PlanDecisionDto decision` | 上游 Port 传来的审批结果   | 决定走拒绝短路还是执行                                   |
+| `IWorkflowContext _`       | 工作流上下文（可发消息/持久化等） | **被忽略**，没用                                    |
+| `CancellationToken ct`     | 取消令牌              | 透传给 `RunStreamingAsync` 和 `writer.WriteAsync` |
+| 返回 `ValueTask<string>`     | 节点输出，也是最终工作流输出    | 返回取消文案或 `state.Answer.ToString()`             |
+
+```cs
+var plannerNode = planPhase.BindAsExecutor("PlannerExecutor");
+var approvalPort = RequestPort.Create<PlanProposalDto, PlanDecisionDto>("PlanApprovalPort");
+var executorNode = executePhase.BindAsExecutor("PlanExecutor");
+
+var workflow = new WorkflowBuilder(plannerNode)
+	.WithName("MafAgentPlanWorkflow")
+	.AddEdge(plannerNode, approvalPort)
+	.AddEdge(approvalPort, executorNode)
+	.WithOutputFrom(executorNode)
+	.Build();
+
+```
+
+**`BindAsExecutor`** 可以把普通的委托给包装成工作流节点，`planPhase` 和 `executePhase` 是两个 lambda，签名是 MAF 约定的 executor 委托形式。
+
+- `AddEdge(a, b)` 声明有向边，决定数据流和调度顺序
+- `WithOutputFrom(executorNode)` 指定最终输出节点
+- `Build()` 生成不可变 `Workflow` 对象
+
+可以说整轮的回合会拆分为三节点流水线图：
+
+```
+[PlannerExecutor] ──► [PlanApprovalPort] ──► [PlanExecutor] ──► 输出
+     ↑只读工具              ↑ RequestPort           ↑全量工具
+  输出 PlanProposalDto    挂起等外部响应          输入 PlanDecisionDto
+```
+
+
+```cs
+var approvalPort = RequestPort.Create<PlanProposalDto, PlanDecisionDto>("PlanApprovalPort");
+```
+
+PlannerExecutor由 planPhase.BindAsExecutor 绑定，作为输入起始信号，"start"，产出结构化提案 PlanProposalDto；
+
+
+>` PlanApprovalPort（RequestPort.Create<PlanProposalDto, PlanDecisionDto>("PlanApprovalPort")）` 是maf框架的官方的人机协同端口，当上游的 PlannerExecutor 返回 PlanProposalDto 流经该节点时，工作流引擎自动暂停状态机，并向外抛出RequestInfoEvent；
+
+
+PlanExecutor（由 executePhase.BindAsExecutor 绑定），当外部向向 RequestPort 回填了 PlanDecisionDto了之后才会被唤醒，接手后续的读写执行。
+
+符号maf executor的委托签名的回调可以这样定义：
+
+```cs
+Func<PlanDecisionDto, IWorkflowContext, CancellationToken, ValueTask<string>> executePhase = async (decision, _, ct) =>
+{
+	if (!decision.Approved)
+	{
+		var cancelNote = string.IsNullOrWhiteSpace(decision.CustomInput)
+			? "已根据你的决定取消本次计划执行，未对工作区进行任何修改。"
+			: $"已取消本次计划执行（备注：{decision.CustomInput.Trim()}），未对工作区进行任何修改。";
+		state.Answer.Append(cancelNote);
+		await writer.WriteAsync(ChatStreamEvents.MessageDelta(cancelNote), ct);
+		return cancelNote;
+	}
+
+	var plan = currentProposal ?? ParsePlanProposal(string.Empty);
+	var approvalContext = BuildApprovedExecutionPrompt(plan, decision);
+	var execMessages = new List<ChatMessage>(baseMessages)
+	{
+		new(ChatRole.User, approvalContext)
+	};
+
+	state.ResetRoundCountersForNextPhase();
+	var webGuidance = AgentTurnRunner.BuildWorkspaceInstructions(allTools);
+	var executorInstructions = string.IsNullOrEmpty(webGuidance)
+		? ExecutorSystemInstructions
+		: $"{ExecutorSystemInstructions}\n\n{webGuidance}";
+	var executorAgent = agentFactory("MafExecutorAgent", executorInstructions, allTools, state.MaxRounds);
+
+	await foreach (var update in executorAgent.RunStreamingAsync(execMessages, cancellationToken: ct))
+	{
+		if (!string.IsNullOrEmpty(update.Text))
+		{
+			state.Answer.Append(update.Text);
+			await writer.WriteAsync(ChatStreamEvents.MessageDelta(update.Text), ct);
+		}
+	}
+
+	return state.Answer.ToString();
+};
+```
+
+它并不会执行任何逻辑，只是创建委托签名的回调，执行是后面的代码：
+
+```cs
+var executorNode = executePhase.BindAsExecutor("PlanExecutor");
+```
+
+工作流跑到 `PlanExecutor`、`PlanApprovalPort` 把 `PlanDecisionDto` 送过来时，MAF 才调用这个委托。
+
+
+在进入规划节点之前，先通过 IsReadOnlyToolName 把 write、edit、create、delete、command、shell、exec 等所有会产生副作用的工具直接从 readOnlyTools 列表中剔除。也就是说，MafPlannerAgent 在模型协议层根本看不见 write_file 或者 run_command，可以杜绝没确认就改代码的可能。
+
+```cs
+await using var run = await InProcessExecution.RunStreamingAsync(
+    workflow, "start", cancellationToken: cancellationToken);
+
+await foreach (var wfEvent in run.WatchStreamAsync(cancellationToken))
+{
+    if (wfEvent is RequestInfoEvent reqInfo
+        && reqInfo.Request.TryGetDataAs<PlanProposalDto>(out var proposal)
+        && proposal is not null)
+    {
+        await writer.WriteAsync(ChatStreamEvents.PlanApprovalRequested(proposal), ct);
+
+        // 等待用户决策
+        decision = await waiter.Task;   // 或 fallback 到推荐选项
+
+        await writer.WriteAsync(ChatStreamEvents.PlanApprovalResolved(decision), ct);
+        await run.SendResponseAsync(reqInfo.Request.CreateResponse(decision));
+    }
+}
+```
+
+这个执行模型依旧是流式事件循环，`RunStreamingAsync` 以 `"start"` 作为初始输入启动工作流，返回一个 `run` 句柄，然后`WatchStreamAsync` 消费工作流产生的事件流，工作流同步跑到 **`RequestPort`** 的时候就会挂起并产出一个 RequestInfoEvent。
+
+外部代码解包 `PlanProposalDto`，推给前端（`ChatStreamEvents.PlanApprovalRequested`），然后阻塞在 `waiter.Task` 上等用户响应
+
+拿到了PlanDecisionDto，`SendResponseAsync` 把响应送回工作流，工作流从挂起点继续，进入 `Executor` 节点
+
+`Executor` 跑完后事件流结束
+
+
+因此这一套总共3个节点：PlannerExecutor ──► PlanApprovalPort ──► PlanExecutor，定位是数据流图，节点之间传递强类型对象，事件驱动执行，`WatchStreamAsync` 消费事件流，`RequestInfoEvent` 是挂起信号。`RequestPort` 提供“暂停-等待外部输入-恢复”，这是状态机里“等待外部事件转移”的同类概念
+
+<svg xmlns="http://www.w3.org/2000/svg" width="680" height="430" viewBox="0 0 680 430">
+  <defs>
+    <marker id="a" markerWidth="8" markerHeight="8" refX="7" refY="2.5" orient="auto">
+      <path d="M0,0 L7,2.5 L0,5 z" fill="#475569"/>
+    </marker>
+    <marker id="ar" markerWidth="8" markerHeight="8" refX="7" refY="2.5" orient="auto">
+      <path d="M0,0 L7,2.5 L0,5 z" fill="#dc2626"/>
+    </marker>
+  </defs>
+
+  <rect width="680" height="430" fill="#f8fafc"/>
+
+  <text x="18" y="24" font-size="15" font-weight="700" fill="#0f172a">AgentPlanWorkflow（Plan 模式）</text>
+  <text x="18" y="42" font-size="10.5" fill="#64748b">只读探索 → 人工审批（挂起/恢复）→ 全量执行；每次运行恰好 1 次审批</text>
+
+  <!-- 主节点 -->
+  <rect x="15" y="82" width="58" height="44" rx="10" fill="#e2e8f0" stroke="#94a3b8"/>
+  <text x="28" y="101" font-size="11.5" font-weight="700" fill="#0f172a">Start</text>
+  <text x="26" y="116" font-size="9.5" fill="#475569">"start"</text>
+
+  <rect x="95" y="66" width="120" height="76" rx="12" fill="#e0f2fe" stroke="#0284c7"/>
+  <text x="105" y="85" font-size="11.5" font-weight="700" fill="#0f172a">PlannerExecutor</text>
+  <text x="105" y="101" font-size="9.5" fill="#334155">只读工具（隔离）</text>
+  <text x="105" y="115" font-size="9.5" fill="#334155">轮次 min(15,N)</text>
+  <text x="105" y="129" font-size="9.5" fill="#334155">→ PlanProposalDto</text>
+
+  <rect x="240" y="66" width="130" height="76" rx="12" fill="#fef3c7" stroke="#d97706"/>
+  <text x="250" y="85" font-size="11.5" font-weight="700" fill="#0f172a">PlanApprovalPort</text>
+  <text x="250" y="101" font-size="9.5" fill="#334155">RequestPort 挂起</text>
+  <text x="250" y="115" font-size="9.5" fill="#334155">&lt;Proposal, Decision&gt;</text>
+  <text x="250" y="129" font-size="9.5" fill="#334155">发 RequestInfoEvent</text>
+
+  <rect x="395" y="66" width="130" height="76" rx="12" fill="#dcfce7" stroke="#16a34a"/>
+  <text x="405" y="85" font-size="11.5" font-weight="700" fill="#0f172a">PlanExecutor</text>
+  <text x="405" y="101" font-size="9.5" fill="#334155">全量工具集</text>
+  <text x="405" y="115" font-size="9.5" fill="#334155">先重置轮次</text>
+  <text x="405" y="129" font-size="9.5" fill="#334155">→ string 总结</text>
+
+  <rect x="550" y="82" width="90" height="44" rx="10" fill="#e2e8f0" stroke="#94a3b8"/>
+  <text x="566" y="101" font-size="11.5" font-weight="700" fill="#0f172a">Output</text>
+  <text x="560" y="116" font-size="9.5" fill="#475569">string 总结</text>
+
+  <!-- 主链路 -->
+  <line x1="73" y1="104" x2="93" y2="104" stroke="#475569" stroke-width="1.8" marker-end="url(#a)"/>
+  <line x1="215" y1="104" x2="238" y2="104" stroke="#475569" stroke-width="1.8" marker-end="url(#a)"/>
+  <text x="216" y="97" font-size="9" fill="#475569">Proposal</text>
+
+  <line x1="370" y1="104" x2="393" y2="104" stroke="#475569" stroke-width="1.8" marker-end="url(#a)"/>
+  <text x="371" y="97" font-size="9" fill="#475569">Decision</text>
+
+  <line x1="525" y1="104" x2="548" y2="104" stroke="#475569" stroke-width="1.8" marker-end="url(#a)"/>
+
+  <!-- 外部审批 -->
+  <rect x="240" y="215" width="155" height="82" rx="12" fill="#f1f5f9" stroke="#64748b"/>
+  <text x="250" y="234" font-size="11.5" font-weight="700" fill="#0f172a">外部审批 / 前端</text>
+  <text x="250" y="250" font-size="9.5" fill="#334155">展示 Options（可多个）</text>
+  <text x="250" y="264" font-size="9.5" fill="#334155">用户选或填自定义输入</text>
+  <text x="250" y="278" font-size="9.5" fill="#334155">无头模式自动选推荐项</text>
+
+  <!-- Port <-> 外部 -->
+  <line x1="275" y1="142" x2="275" y2="213" stroke="#475569" stroke-width="1.8" marker-end="url(#a)"/>
+  <text x="281" y="178" font-size="9" fill="#475569">挂起</text>
+  <text x="281" y="191" font-size="9" fill="#475569">RequestInfoEvent</text>
+
+  <line x1="345" y1="215" x2="345" y2="144" stroke="#475569" stroke-width="1.8" marker-end="url(#a)"/>
+  <text x="281" y="206" font-size="9" fill="#475569">SendResponseAsync(Decision)</text>
+
+  <!-- 取消短路 -->
+  <rect x="415" y="215" width="165" height="82" rx="12" fill="#fee2e2" stroke="#dc2626"/>
+  <text x="425" y="234" font-size="11.5" font-weight="700" fill="#7f1d1d">取消短路（Approved=false）</text>
+  <text x="425" y="250" font-size="9.5" fill="#7f1d1d">不构造执行 Agent</text>
+  <text x="425" y="264" font-size="9.5" fill="#7f1d1d">不修改工作区</text>
+  <text x="425" y="278" font-size="9.5" fill="#7f1d1d">输出取消文案并返回</text>
+
+  <line x1="475" y1="142" x2="475" y2="213" stroke="#dc2626" stroke-width="1.8" marker-end="url(#ar)"/>
+  <text x="481" y="182" font-size="9" fill="#dc2626">false</text>
+
+  <!-- 结论 -->
+  <rect x="15" y="325" width="650" height="88" rx="12" fill="#ffffff" stroke="#cbd5e1"/>
+  <text x="28" y="345" font-size="11" font-weight="700" fill="#0f172a">关键结论</text>
+  <text x="28" y="362" font-size="9.5" fill="#334155">• 单 RequestPort + 无回边 → 每次运行恰好 1 次审批（图结构决定，非硬编码常量）</text>
+  <text x="28" y="377" font-size="9.5" fill="#334155">• 多审批扩展：加多个 RequestPort、加回边，或外层循环调用 ExecuteAsync</text>
+  <text x="28" y="392" font-size="9.5" fill="#334155">• Options 数量无上限（可 2+）；EnsureDefaultOptions 仅在为空时补默认项</text>
+</svg>
+
+
+但是Plan模式下不推荐加裸的回边，推荐加有**明确出口、有次数上限**、有状态区分的受控回边。裸的回边是Executor直接连回Planner，这个会把Plan模式变成失控的ReAct循环，可能导致上下文污染、trace积累、后续Planner会被旧计划和已经执行的结果干扰，副作用也是不可逆的。
+
+有的回边可以加：
+
+**Approval → Planner** 这个回边是可以加的，用户选修改计划/重新规划的时候，推荐。明确区分“取消”和“退回修改”；限制修订次数（如 2~3 次）；每次重新走审批
+
+**Planner → Planner** 这个也可以，可以让模型自我反思多轮，在 Planner 内部用 round budget 解决，不必提升为图回边
+
+### 敏感指令的HITL
+
+敏感指令hitl和Plan模式的hitl可以共享一套编排原语，用类型化消息+挂起屏障+外部响应恢复+拒绝短路来实现。
+
+区别在于审批点不一样，又该审批多少次，审批时候给人看什么，因为每次敏感动作前都可能要触发，可能是0~N次，port在循环/工具调用链路上。
+
+适合**工具种类固定、数量少**的场景：
+
+```
+Agent → [工具调用路由]
+          ├─ 只读/低风险 → 直接执行
+          └─ 敏感工具 → ApprovalPort（挂起）→ 执行/拒绝
+```
+
+每个敏感工具一个 Port，或一个统一 Port + 决策里带 `ToolCallId`。缺点是敏感工具集合变了要改图。
+
+动态拦截则是审批放在工具调用层，这个模式更常用。如果你的工具比较多、风险规则变化多，你就可以在工具执行前加一道**拦截器/中间件**：
+
+```
+Agent 发起 tool_call
+   → Policy 判定（工具名/参数/路径/命令白名单）
+      ├─ 自动放行 → 执行工具 → 结果回给 Agent
+      └─ 需审批 → 挂起，发 ApprovalRequestEvent
+                    → 外部响应 approve/deny/修改参数
+                    → approve: 执行并回结果
+                    → deny: 把拒绝原因作为 tool result 回给 Agent
+```
+
+这更接近 **Human-in-the-loop as a tool-call gate**，编排框架只需要提供“挂起-恢复”和事件流，不需要为每个敏感工具画边。
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

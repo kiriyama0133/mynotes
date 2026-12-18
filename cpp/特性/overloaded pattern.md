@@ -285,5 +285,64 @@ Entry(K&& k, V&& v, std::size_t h)
 
 直接写`key(std::move(k))`：哪怕调用方传进来的是个具名左值（比如外面的 `std::string name = "abc"; Entry e(name, ...);`），`std::move(k)` 也会把它强转成右值，把调用方原本还想继续用的 `name` 掏空/移动走，造成后续使用悬空或意外修改。
 
+## 特殊成员函数
+
+
+```cpp
+Bucket() = default;
+Bucket(const Bucket&) = delete; // ban copy-ctor
+Bucket& operator=(const Bucket&) = delete;
+
+Bucket(Bucket&&) noexcept = default;
+Bucket& operator=(Bucket&&) noexcept = default;
+```
+
+我们在编写运行时的类的时候，必须要严格管控对象的生命周期和资源所有权规则，比如说Bucket桶，我们不想让它被拷贝，从而防止从其他地方修改，就可以删除掉这个规则：
+
+```cpp
+Bucket(const Bucket&) = delete;
+Bucket& operator=(const Bucket&) = delete;
+```
+
+禁止通过另一个Bucket对象来构造当前的Bucket：
+
+```cpp
+Bucket<int, int> a;
+Bucket<int, int> b(a);  // 编译错误
+```
+
+这里的 `Bucket(const Bucket&)` 就是拷贝构造函数，因为拷贝构造就要满足不修改被复制的源对象、能够接受普遍左值对象、能够接受const左值对象。
+
+所以说标准的拷贝形式就是这样！第二行也是一样，将=操作符给禁用了，之后想要用 b = a也会编译错误。
+
+移动构造是另一种写法：
+
+```cpp
+Bucket(Bucket&&) noexcept = default;
+Bucket& operator=(Bucket&&) noexcept = default;
+```
+
+传递一个右值引用时允许的，通常用于移动资源：
+
+```cpp
+Bucket<int, int> a;
+Bucket<int, int> b(std::move(a));
+```
+
+因为Bucket内部用了：
+
+```cpp
+std::unique_ptr<Page> head_;
+std::size_t size_ = 0;
+```
+
+`unique_ptr` 有一个重要特性，允许移动，不允许拷贝行为：
+
+```cpp
+std::unique_ptr<int> a = std::make_unique<int>(10);
+
+// auto b = a;            // 编译错误：不能拷贝
+auto c = std::move(a);    // 合法：可以移动
+```
 
 
