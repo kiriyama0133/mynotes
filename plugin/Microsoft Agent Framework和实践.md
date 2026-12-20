@@ -1880,3 +1880,290 @@ RequestPort.Create<PlanProposalDto, PlanDecisionDto>(
 
 ![](https://pub-dd8e151a60af44cfbe36beaaf0ad54e8.r2.dev/2026/12/1797696743605-810uhdnm.webp)
 
+### 工作流的最终输出**WithOutputFrom**
+
+.WithOutputFrom(executorNode) 它指定 `executorNode` 的输出作为这个 Workflow 的输出。因为 Planner 的计划只是中间结果，最终工作流的业务结果是 Executor 的执行结果。
+
+我们启动workflow和处理事件流：
+
+```cs
+await using var run = await InProcessExecution.RunStreamingAsync(
+    workflow,
+    "start",
+    cancellationToken: cancellationToken);
+```
+
+
+**InProcessExecution.RunStreamingAsync** 是进程内的workflow执行器
+
+|参数|含义|
+|---|---|
+|`workflow`|已经构建好的 Workflow|
+|`"start"`|初始输入|
+|`cancellationToken`|取消控制|
+
+这里的 `"start"` 会作为工作流初始输入传入 Planner Executor，因为 `planPhase` 的第一个参数是 `string`，所以类型是匹配的。
+
+`await using` 表示这个运行实例实现了异步释放接口，离开作用域时会自动执行异步清理。
+
+这里的 `run` 代表一次实际的 Workflow 运行实例，不是 Workflow 定义本身。
+
+**WatchStreamAsync** 可以去监听工作流事件：
+
+```cs
+await foreach (var wfEvent in run.WatchStreamAsync(cancellationToken))
+{
+    // ...
+}
+```
+
+因为workflow的执行可不是那么简单的去await：
+
+```cs
+await planner;
+await approval;
+await executor;
+```
+
+而是由 Workflow Runtime 调度各个节点，外部代码通过 `WatchStreamAsync()` 监听工作流执行过程中产生的事件。
+
+```cs
+if (wfEvent is RequestInfoEvent reqInfo)
+```
+
+也就是说，当工作流运行到需要外部响应的 RequestPort 时，会产生一个请求信息事件，让外部代码接管请求处理器，这就是人工审批能够介入 Workflow 的关键。
+
+**TryGetDataAs** 提取请求的数据：
+
+
+```cs
+if (reqInfo.Request.TryGetDataAs<PlanProposalDto>(
+    out var proposal)
+    && proposal is not null)
+```
+
+这里是从 Workflow 发出的 Request 中提取指定类型的数据：PlanProposalDto，`TryGetDataAs<T>()` 是一种安全尝试转换的模式，它通过 `out` 参数返回提取出来的数据，并通过 `bool` 表示是否成功。
+
+因此这里的判断包含两个条件：
+
+1. Request 中的数据可以转换为 `PlanProposalDto`。
+2. 提取出来的 proposal 不是 null。
+
+随后：
+
+```cs
+await writer.WriteAsync(
+    ChatStreamEvents.PlanApprovalRequested(proposal),
+    cancellationToken);
+```
+
+把计划审批请求转换为项目自己的 `ChatStreamEvent`，发送给前端。
+
+这里体现了两个不同的事件体系：
+
+|事件体系|用途|
+|---|---|
+|Microsoft Agent Framework Workflow Event|通知应用 Workflow 内部发生了什么|
+|项目自己的 `ChatStreamEvent`|通知前端应该展示什么|
+
+Workflow 不需要知道前端如何展示审批卡片，项目通过事件适配完成了两者之间的转换。
+
+**人工审批是如何把用户输入送回 Workflow 的**？
+
+
+```cs
+PlanDecisionDto decision;
+
+if (registerPlanWaiter is not null)
+{
+    var waiter = registerPlanWaiter(proposal.RequestId);
+
+    await using var reg = cancellationToken.Register(
+        () => waiter.TrySetCanceled(cancellationToken));
+
+    decision = await waiter.Task;
+}
+else
+{
+    var rec = proposal.Options.FirstOrDefault(o => o.Recommended)
+        ?? proposal.Options.FirstOrDefault();
+
+    decision = new PlanDecisionDto(
+        true,
+        rec?.Id,
+        rec?.Label,
+        null);
+}
+```
+
+**registerPlanWaiter** 是一个可空委托：
+
+```cs
+Func<string, TaskCompletionSource<PlanDecisionDto>>?
+    registerPlanWaiter
+```
+
+
+`TaskCompletionSource<T>` 是一个非常重要的 .NET 异步同步原语，它可以允许一个地方创还能一个没有完成的Task，另一个地方在未来某个时刻完成它。
+
+比如说：
+
+```cs
+var tcs = new TaskCompletionSource<string>();
+
+// 当前方法等待
+var task = tcs.Task;
+...
+// 另一个地方完成任务
+tcs.SetResult("Hello");
+
+// 原先等待的地方继续执行
+var result = await task;
+```
+
+
+这里没有必要一直阻塞一个线程，`await` 会挂起当前异步方法，等 Task 完成后再继续。
+
+
+```cs
+var waiter = registerPlanWaiter(proposal.RequestId);
+```
+
+注册一个和当前计划请求关联的等待器，它解决的是异步交互中的请求关联问题。
+
+```
+连接 A：
+  RequestId = 123
+  等待用户审批
+
+连接 B：
+  RequestId = 456
+  等待用户审批
+```
+
+当用户在前端提交审批结果时，服务端可以通过 RequestId 找到对应的 `TaskCompletionSource`，完成正确的等待任务，否则，当多个用户或多个会话同时进行 Plan 审批时，就可能把一个人的决策交给另一个 Workflow。
+
+**cancellationToken.Register** 这个表示当外部的cancellationToken被取消的时候，执行注册的回调，我们的回调工作是：
+
+```cs
+waiter.TrySetCanceled(cancellationToken);
+```
+
+将等待中的 Task 标记为取消。
+
+
+```cs
+decision = await waiter.Task;
+```
+
+就不会无限等待一个已经取消的请求。
+
+这里还要区分两种取消：
+
+- `CancellationToken`：外部通知当前操作取消。
+- `TaskCompletionSource`：负责把这个取消结果传递给正在等待的异步方法。
+
+如果调用方没有提供 `registerPlanWaiter`，就选择推荐方案；如果没有推荐方案，则选择第一个选项。然后创建一个批准的 `PlanDecisionDto` ：
+
+```cs
+else
+{
+    var rec = proposal.Options.FirstOrDefault(o => o.Recommended)
+        ?? proposal.Options.FirstOrDefault();
+
+    decision = new PlanDecisionDto(
+        true,
+        rec?.Id,
+        rec?.Label,
+        null);
+}
+```
+
+不过在真实产品中，如果操作具有较高破坏性，我会建议没有审批能力时默认拒绝，而不是自动批准。这属于产品安全策略，和当前代码实现的自动审批回退是两回事。
+
+下面是最为关键的一行 **SendResponseAsync**。
+
+
+```cs
+await writer.WriteAsync(
+    ChatStreamEvents.PlanApprovalResolved(decision),
+    cancellationToken);
+
+await run.SendResponseAsync(
+    reqInfo.Request.CreateResponse(decision));
+```
+
+第一行里告诉了前端审批已经完成，第二行将用户的决策交给workflow runtime，这才是 Workflow 从暂停状态恢复的关键。
+
+![](https://pub-dd8e151a60af44cfbe36beaaf0ad54e8.r2.dev/2026/12/1797752767235-0dd90fdm.webp)
+
+这里需要记住：
+
+**TaskCompletionSource 负责等待外部应用层的用户输入；SendResponseAsync 负责把响应真正交回 Workflow Runtime。**
+
+两者不是同一个机制。
+
+## 个人的思考
+
+如果未来我们想要让Agent Runtime去支持多个用户额度多个并发会话，可以把一次Agent会话设计成一个独立的Scope作用域，让会话级的资源和状态在Scope生命周期内创建，共享和释放。
+
+DI Scope可以实现依赖注入容器中的服务的生命周期边界，**Agent Session** 业务层面的会话生命周期边界。
+
+每个用户都有自己的项目，甚至可能同时打开多个会话，这些数据是不能相互污染的，因此可以把每个会话看成一个独立的运行环境。
+
+![](https://pub-dd8e151a60af44cfbe36beaaf0ad54e8.r2.dev/2026/12/1797753152305-gnt35onr.webp)
+
+这样，A 的工具调用和状态更新不会影响 B。
+
+可以考虑这样的服务生命周期：
+
+| 服务                   | 生命周期                    | 原因          |
+| -------------------- | ----------------------- | ----------- |
+| `IChatClientFactory` | Singleton               | 共享模型客户端创建能力 |
+| `AgentToolRegistry`  | Singleton               | 工具定义注册表     |
+| `AgentSession`       | Scoped                  | 单个会话的状态     |
+| `AgentSessionState`  | Scoped                  | 会话级状态       |
+| `AgentTurnState`     | Transient / 每 Turn 显式创建 | 每次请求独立      |
+| `AgentTurnRunner`    | Scoped 或 Transient      | 取决于是否有实例状态  |
+不能认为一次http请求的DI Scope就等于一个Agent Session，用户大概率是通过ws来连接，连接上进行多个Agent Turn，此时：
+
+```
+WebSocket Connection
+    |
+    +-- Agent Session A
+    |      |
+    |      +-- Turn 1
+    |      +-- Turn 2
+    |
+    +-- Agent Session B
+           |
+           +-- Turn 1
+```
+
+一个连接可以有多个会话，一个会话也可能在连接断开后继续存在。更推荐由业务层的 `AgentSessionManager` 管理 Session，并为每个 Session 创建独立的 DI Scope：
+
+```cs
+public sealed class AgentSessionManager(
+    IServiceScopeFactory scopeFactory)
+{
+    public async Task RunSessionAsync(
+        string sessionId,
+        CancellationToken cancellationToken)
+    {
+        await using var scope =
+            scopeFactory.CreateAsyncScope();
+
+        var session = scope.ServiceProvider
+            .GetRequiredService<AgentSession>();
+
+        await session.RunAsync(
+            sessionId,
+            cancellationToken);
+    }
+}
+```
+
+这只是生命周期示意。实际实现还需要处理 Session 的创建、恢复、并发访问和释放。
+
+
+

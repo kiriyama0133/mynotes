@@ -6,366 +6,114 @@ tags:
   - genocs
   - ddd
 ---
-这个是个非常典型的基于DDD实践的，和基于Genocs工具包实现的一个模板文件，我们·可以基于命令简单的通过模板创建项目和部署。
 
-我们可以在终端里用dotnet命令安装模板和指定版本：
+> 本文以基于 **Genocs** 工具链的 `Genocs.CleanArchitecture.Template` 为蓝本，按照**自顶向下（全局架构 → 核心领域 → 读写双路径 → 基础设施与跨服务通信 → 工程治理）**的顺序，循序渐进地拆解一个现代 .NET Clean Architecture + DDD + CQRS 项目是如何落地的。
 
-```shell
-# .NET 7/8/9/10+ 推荐命令
-dotnet new install Genocs.CleanArchitecture.Template
+---
 
-# 如需安装指定版本（可选）
-dotnet new install Genocs.CleanArchitecture.Template::9.0.0
+## 一、全局架构与依赖法则
+
+在传统三层架构（Controller → Service → DAO）中，随着业务复杂度上升，通常会遇到三个结构性问题：
+
+1. **持久化与领域耦合**：实体类直接承载 ORM 特性与外键字段，表结构或 ORM 变更会直接波及业务逻辑。
+2. **贫血模型与规则分散**：实体仅包含属性，业务校验分散在各个 Service 中，调用方容易绕过约束直接修改状态。
+3. **读写模型耦合**：复杂查询与事务写入共用同一套 ORM 实体与变更追踪机制，既增加内存开销，又容易引发锁竞争。
+
+**Clean Architecture + DDD + CQRS** 的核心思路，是通过**依赖倒置原则（DIP）将易变的外部基础设施（HTTP、SQL Server、RabbitMQ）隔离在外层，使核心领域模型不依赖任何外部框架。
+
+### 1.1 分层与依赖法则（Dependency Rule）
+
+源码依赖箭头**只能从外向内指**，内圈永远不知道外圈的存在：
+
+```mermaid
+flowchart TB
+    subgraph Outer["外圈：入口与宿主（Composition Root）"]
+        WebApi["WebApi（HTTP Controller / Presenter / DI 组装）"]
+        Worker["Worker（后台消息消费者进程）"]
+    end
+
+    subgraph Infra["基础设施层（Infrastructure）"]
+        EF["EF Core + SQL Server（写侧持久化 / Outbox）"]
+        Dapper["Dapper 原生 SQL（读侧高速查询）"]
+        Bus["Rebus / MassTransit + Refit / Polly（通信）"]
+    end
+
+    subgraph App["应用编排层（Application）"]
+        UC["Use Cases（Deposit / Withdraw / GetAccountDetails）"]
+        Ports["抽象契约（IAccountRepository / IAccountQueries / IUnitOfWork / IOutputPort）"]
+    end
+
+    subgraph Core["领域核心层（Domain —— 零外部依赖）"]
+        Agg["聚合根（Account / Customer）"]
+        VO["值对象（PositiveMoney / SSN / Name）"]
+        Factory["领域工厂契约（IEntityFactory）"]
+    end
+
+    WebApi --> App
+    WebApi --> Infra
+    Worker --> App
+    Worker --> Infra
+    Infra --> App
+    Infra --> Core
+    App --> Core
 ```
-
->注：在较旧的 .NET 6 及更早版本中，安装语法为 dotnet new -i Genocs.CleanArchitecture.Template。
-
-模板对应的短名称（Short Name）为 gnx-cleanarchitecture，可以通过 --help查看支持的全部配置项（如支持的数据库、消息代理选型等）：
-`dotnet new gnx-cleanarchitecture --help`
-
-```shell
-[17:27:11] PS C:\Users\20742>  dotnet new gnx-cleanarchitecture --help
-Genocs: Clean Architecture Template (C#)
-Author: Nocco Giovanni Emanuele
-
-Usage:
-  dotnet new gnx-cleanarchitecture [options] [template options]
-
-Options:
-  -n, --name <name>       The name for the output being created. If no name is specified, the name of the output
-                          directory is used.
-  -o, --output <output>   Location to place the generated output.
-  --dry-run               Displays a summary of what would happen if the given command line were run if it would result
-                          in a template creation. [default: False]
-  --force                 Forces content to be generated even if it would change existing files. [default: False]
-  --no-update-check       Disables checking for the template package updates when instantiating a template. [default:
-                          False]
-  --project <project>     The project that should be used for context evaluation.
-  -lang, --language <C#>  Specifies the template language to instantiate.
-  --type <solution>       Specifies the template type to instantiate.
-
-Template options:
-  -uc, --use-cases <basic|full|readonly>   Type: choice
-                                             full      Full Wallet Account Balance Management (Read/Write)
-                                             basic     Allow Customer to Register and to Get Customer Details
-                                           (Read/Write)
-                                             readonly  Read Customer and Account Details (Read Only)
-                                           Default: full
-  -sb, --service-bus <choice>              Type: choice
-                                             azureservicebus  Azure Service Bus (AzureServiceBus)
-                                             masstransit      Mass Transit Service Bus (MassTransit)
-                                             nservicebus      Particular Software Service Bus (NServiceBus)
-                                             rebus            Rebus Service Bus (Rebus)
-                                           Default: rebus
-  -da, --database <mongodb|sqlserver|...>  Type: choice
-                                             mongodb    MongoDB Database (MongoDb)
-                                             sqlserver  SQL Server Database (SQLServer)
-                                             inmemory   In Memory database for Debug (InMemory)
-                                           Default: sqlserver
-
-[17:27:14] PS C:\Users\20742>
-```
-
-创建：`dotnet new gnx-cleanarchitecture --name "dddotNet" -o "./dddotNet"`
-
-更新： `dotnet new install Genocs.CleanArchitecture.Template`
-
-## 工具链
-
-Genocs 系列是该模板的基石组件，提供了统一的基础设施抽象、规范与工具链：
-
-DDD的基础模型包括实体、聚合根、通用拓展与类型定义、结构化日志封装与统一配置比如Domain、Contracts文件夹里的内容由Gencos.Common工具提供。结构化日志封装与统一配置比如webapi、Worker由Gencos.Logging提供。OpenTelemetry / APM 链路追踪与指标收集由Genocs.Telemetry提供。OpenAPI / Swagger 接口文档自动化配置与增强比如webapi里的内容由Genocs.WebApi.OpenApi提供。
-
-## 架构分层
-
-数据持久化实现的位置默认在Infrastructure.csproj与 Host.csproj中：
-
-• Microsoft.EntityFrameworkCore.SqlServer (10.0.8)：SQL Server 数据库持久化提供程序。
-• Microsoft.EntityFrameworkCore.InMemory (10.0.8)：内存数据库（常用于本地快速开发或调试）。
-• Microsoft.EntityFrameworkCore.Tools / Design (10.0.8)：EF Core 迁移与脚手架工具。
-
-传统的架构中，持久层是直接把实体类与数据库表绑定，一个模型打到底，但在本项目中，持久化相关的职责被精细地切分在不同层级中：
 
 ![](https://pub-dd8e151a60af44cfbe36beaaf0ad54e8.r2.dev/2026/11/1794489788406-fzegrasu.webp)
 
-### 领域模型层
+| 层级 | 核心职责 | 允许依赖 | 严禁出现 |
+| :--- | :--- | :--- | :--- |
+| **Domain（领域层）** | 聚合根、实体、值对象、业务不变量、领域事件 | 仅语言基础库与极薄的 `Genocs.Common` 抽象 | EF Core、SQL、HTTP、外键字段、第三方 SDK |
+| **Application（应用层）** | 用例编排（Use Case）、输入/输出端口、仓储与查询接口 | 仅 `Domain` | 具体数据库驱动、ASP.NET Core `Controller`/`HttpContext` |
+| **Infrastructure（基础设施层）** | 仓储实现、Dapper 查询实现、DbContext、消息总线、弹性 HTTP | `Application`、`Domain` 及各类外部驱动 | 核心业务规则判断 |
+| **WebApi / Worker（宿主层）** | 协议适配（HTTP / MQ 消费）、Presenter 视图组装、DI 组合根 | 所有层（仅用于装配依赖） | 直接操作 `DbContext` 或编写业务计算逻辑 |
 
-契约定义层（位于 Domain 与 Application）,比如Application/Repositories的IAccountRespository.cs中的：
+### 1.2 快速脚手架初始化
 
-```cs
-using dddotNet.Domain.Accounts;
+模板基于 `dotnet new` 分发，按需选择用例规模、消息总线与数据库即可生成完整骨架：
 
-namespace dddotNet.Application.Repositories;
+```shell
+# 安装 / 更新模板（.NET 7+）
+dotnet new install Genocs.CleanArchitecture.Template
 
-public interface IAccountRepository
-{
-    Task<IAccount?> GetAsync(Guid id, CancellationToken cancellationToken = default);
-    Task AddAsync(IAccount account, ICredit credit, CancellationToken cancellationToken = default);
-    Task UpdateAsync(IAccount account, ICredit credit, CancellationToken cancellationToken = default);
-    Task UpdateAsync(IAccount account, IDebit debit, CancellationToken cancellationToken = default);
-    Task DeleteAsync(IAccount account, CancellationToken cancellationToken = default);
-}
+# 生成项目
+dotnet new gnx-cleanarchitecture --name "dddotNet" -o "./dddotNet"
 ```
 
-模板里订阅契约的时候直接使用的是Domain层的领域模型定义的聚合根里的内容，IEntityFactory 负责解耦领域对象与持久化对象的实例化。·
+| 常用参数 | 可选值 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `-uc, --use-cases` | `full` / `basic` / `readonly` | `full` | 完整钱包读写 / 基础开户 / 纯只读 |
+| `-sb, --service-bus` | `rebus` / `masstransit` / `azureservicebus` / `nservicebus` | `rebus` | 异步消息总线实现 |
+| `-da, --database` | `sqlserver` / `mongodb` / `inmemory` | `sqlserver` | 持久化存储引擎 |
 
-```cs
-public interface IAccount : IAggregateRoot<Guid>
-{
-    ICredit Deposit(IEntityFactory entityFactory, PositiveMoney amountToDeposit);
-    IDebit? Withdraw(IEntityFactory entityFactory, PositiveMoney amountToWithdraw);
-    bool IsClosingAllowed();
-    Money GetCurrentBalance();
-}
-...
-/// <summary>
-/// The <c>IEntityFactory</c> interface defines a contract for creating instances of domain entities such as customers, accounts, credits, and debits.
-/// It provides methods for instantiating these entities with the necessary parameters,
-/// ensuring that the creation logic is centralized and consistent across the application.
-/// </summary>
-public interface IEntityFactory
-{
-    ICustomer NewCustomer(SSN ssn, Name name);
-    IAccount NewAccount(ICustomer customer);
-    ICredit NewCredit(IAccount account, PositiveMoney amountToDeposit, DateTime transactionDate);
-    IDebit NewDebit(IAccount account, PositiveMoney amountToWithdraw, DateTime transactionDate);
-}
-```
+---
 
-DDD里，领域层Domain必须保存纯粹，不能依赖具体的ORM，如Entity Frame Core、Dapper 或者特定数据库生成的类，如果 `IAccount` 内部直接 `new Credit(...)` 或 `new Debit(...)`，甚至直接调用持久化框架的工厂/上下文，那么`Account` 必须知道 `Credit` / `Debit` 的具体实现类（而不是接口 `ICredit` / `IDebit`）。如果 `Credit` 对象的创建过程需要依赖数据库主键生成器、全局 ID 生成算法、或是特定 ORM 跟踪的上下文，`Account` 实体就会强耦合这些底层基础设施。
+## 二、领域核心层（Domain）
 
-引入 `IEntityFactory` 后的解耦：`Account` 只需要调用 `entityFactory.CreateCredit(...)` 或类似的抽象方法。`Account` 只依赖 `IEntityFactory` 抽象接口，而不关心 `Credit` 底层到底是用什么具体类初始化的、主键是如何生成的、或者是如何注册到 ORM 跟踪上下文里的。
+Domain 层不依赖数据库与外部框架，核心由三个构件组成：值对象、聚合根、领域工厂。
 
-这个实体工厂接口的实现在SQLServer的持久层，就是这样，领域层的 Domain.Accounts.Account 只有业务逻辑和流水集合，它根本不知道关系型数据库里需要 CustomerId这个外键字段。
+### 2.1 值对象（Value Object）：以类型约束业务规则
 
-### 持久化的实现层
+领域层避免直接使用基础类型表达业务概念（Primitive Obsession）：
+- 身份证号定义为 `SSN`，而非 `string`；
+- 客户姓名定义为 `Name`，而非 `string`；
+- 存取款金额定义为 `PositiveMoney`，而非 `decimal`（在构造函数中强制校验 `> 0`）。
 
-```cs
-namespace dddotNet.Infrastructure.PersistenceLayer.SQLServer;
+只要一个 `PositiveMoney` 实例构造成功，其合法性即由类型保证，下游方法无需重复编写 `if (amount <= 0)` 校验逻辑。
 
-public sealed class EntityFactory : IEntityFactory
-{
-    public IAccount NewAccount(ICustomer customer)
-    {
-        var account = new Account(customer);
-        return account;
-    }
+### 2.2 聚合根（Aggregate Root）：不变量约束与事务边界
 
-    public ICredit NewCredit(IAccount account, PositiveMoney amountToDeposit, DateTime transactionDate)
-        => new Credit(account, amountToDeposit, transactionDate);
+在贫血模型中，任意 Service 都可以直接修改 `account.Balance`，一旦业务规则变更（例如取款前校验余额、销户前校验余额为零），修改点会分散在多处代码。
 
-    public ICustomer NewCustomer(SSN ssn, Name name)
-        => new Customer(ssn, name);
+DDD 要求**所有状态变更必须通过聚合根公开的领域方法执行**：
 
-    public IDebit NewDebit(IAccount account, PositiveMoney amountToWithdraw, DateTime transactionDate)
-        => new Debit(account, amountToWithdraw, transactionDate);
-}
-```
-
-最后，webapi中，在SQLServerInfrastructureExtensions.cs中，将SQLServer的工厂实现绑定给领域接口：
-
-```cs
-namespace dddotNet.WebApi.Extensions.SQLServer;
-
-public static class SQLServerInfrastructureExtensions
-{
-    private static readonly Lock MigrationLock = new();
-
-    public static IServiceCollection AddSQLServerPersistence(this IServiceCollection services, IConfiguration configuration)
-    {
-        services.AddScoped<IEntityFactory, EntityFactory>();
-
-        services.AddDbContext<GenocsContext>(options =>
-            options
-                .ConfigureWarnings(w => w.Ignore(RelationalEventId.PendingModelChangesWarning))
-                .UseSqlServer(
-                    configuration.GetConnectionString("DefaultConnection"),
-                    b =>
-                    {
-                        b.MigrationsAssembly("dddotNet.Infrastructure");
-                        b.EnableRetryOnFailure();
-                    }));
-
-        services.AddScoped<IUnitOfWork, UnitOfWork>();
-
-        services.AddScoped<IAccountRepository, AccountRepository>();
-        services.AddScoped<ICustomerRepository, CustomerRepository>();
-
-        return services;
-    }
-
-    public static IServiceProvider UseSqlServerPersistence(this IServiceProvider serviceProvider)
-    {
-        const int maxAttempts = 5;
-
-        for (int attempt = 1; attempt <= maxAttempts; attempt++)
-        {
-            try
-            {
-                using var scope = serviceProvider.CreateScope();
-                var context = scope.ServiceProvider.GetService<GenocsContext>();
-
-                if (context?.Database.IsSqlServer() != true)
-                {
-                    return serviceProvider;
-                }
-
-                lock (MigrationLock)
-                {
-                    // CreateExecutionStrategy retries transient failures while creating/migrating a fresh database.
-                    var strategy = context.Database.CreateExecutionStrategy();
-                    strategy.Execute(() => context.Database.Migrate());
-                }
-
-                if (context.Database.CanConnect())
-                {
-                    return serviceProvider;
-                }
-            }
-            catch (SqlException) when (attempt < maxAttempts)
-            {
-                Thread.Sleep(TimeSpan.FromMilliseconds(250 * attempt));
-            }
-        }
-
-        // Last attempt should surface an actionable exception instead of silently starting with a broken DB.
-        using (var scope = serviceProvider.CreateScope())
-        {
-            var context = scope.ServiceProvider.GetService<GenocsContext>();
-            if (context?.Database.IsSqlServer() == true)
-            {
-                lock (MigrationLock)
-                {
-                    var strategy = context.Database.CreateExecutionStrategy();
-                    strategy.Execute(() => context.Database.Migrate());
-                }
-            }
-        }
-
-        return serviceProvider;
-    }
-}
-```
-
-AddSQLServerPersistence方法中，应用层的接口都被绑定到了具体的实现上：
-
-- `IEntityFactory` -> `EntityFactory`
-    
-- `IUnitOfWork` -> `UnitOfWork` （正是我们刚才讨论的**事务边界**实现）
-    
-- `IAccountRepository` / `ICustomerRepository` -> 具体实现。
-
-从结果来说，应用层和领域层完全不知道ef core、sql server的存在，如果想更换为postgresql，只需要更新一个扩展方法，应用层完全不用修改，这个就叫做依赖倒置原则。
-
-对于数据库的重试策略这里下了功夫：
-
-```cs
-services.AddDbContext<GenocsContext>(options =>
-	options
-		.ConfigureWarnings(w => w.Ignore(RelationalEventId.PendingModelChangesWarning))
-		.UseSqlServer(
-			configuration.GetConnectionString("DefaultConnection"),
-			b =>
-			{
-				b.MigrationsAssembly("dddotNet.Infrastructure");
-				b.EnableRetryOnFailure();
-			}));
-```
-
- **`b.EnableRetryOnFailure()`**：告诉 EF Core，如果是由于网络抖动等瞬时故障导致的 SQL 异常，自动重试。**`context.Database.CreateExecutionStrategy()`**：这是 EF Core 官方推荐的做法。**当你开启了 `EnableRetryOnFailure` 后，如果手动调用 `Migrate()` 或者手动开启事务，必须用 `ExecutionStrategy.Execute(...)` 包起来**。否则 EF Core 会抛出异常。这段代码正确处理了这个细节，确保在连接不稳定时迁移也能安全重试。
-UseSqlServerPersistence里有一个防并发启动的锁机制Lock，这里用了`MigrationLock` 锁。 这通常是为了防止在**多线程启动**（比如同一台机器上跑多个 Worker 或者服务器）时，多个实例同时尝试执行 `Database.Migrate()`，导致数据库表被锁死或迁移报错。
-`IUnitOfWork` 注册为 `Scoped`（每次 HTTP 请求一个）。**在一次 HTTP 请求（即一个 Use Case 用例）中，共享同一个 UnitOfWork 和 DbContext**，从而保证事务的一致性。但要注意：如果在 `UnitOfWork` 内部去调用第三方 API（比如发邮件、调微信支付），第三方 API 成功但 `SaveChangesAsync` 失败了，就会导致数据不一致。
-
-> **建议**：在生产环境，最好不要让应用程序在启动时自动执行迁移。更规范的做法是：把数据库迁移作为一个**独立的 CI/CD 步骤**（例如使用 EF Core CLI 的 `dotnet ef database update`），在应用部署前由流水线执行一次。
-
-不过当前项目在 Account.Deposit(IEntityFactory, ...) 中传入工厂的设计确实“偏重”了，具有明显的过度工程（Over-engineering）痕迹。在现代 .NET / DDD 工程实践中，更推荐【由聚合根内部直接创建 Credit】配合 EF Core 的高级映射能力。Genocs 模板遵循 Uncle Bob 的严苛 Clean Architecture流派）之所以这么设计，是为了追求极致的“持久化无知”
-
-1. 它不想让 Domain 层的 Credit 包含任何数据库外键字段（如 AccountId）。
-2. 它在基础设施层写了一个 SQLServer.Credit 继承自 Domain.Credit，专门加上了 AccountId。
-3. 为了让领域层不知不觉用上这个带外键的派生类，它不得不发明了 IEntityFactory，并通过 Deposit 参数暗度陈仓地传进去。
-
-而且领域模型无需声明 public Guid AccountId { get; }，EF Core 的 Fluent API 会自动在数据库层维护外键：
-
-```cs
-// 在 GenocsContext.cs 中配置：
-modelBuilder.Entity<Account>(b =>
-{
-	b.ToTable("Account");
-	// 配置一对多关系，外键定义为影子属性 "AccountId"，完全不污染领域模型
-	b.HasMany(a => a.Credits)
-	 .WithOne()
-	 .HasForeignKey("AccountId");
-});
-```
-
-不过用于学习的话，已经足够了。
-
-
-领域层只与接口交互，具体实现被彻底隐藏在 `IEntityFactory` 的具体实现类（如 `SqlEntityFactory`）之后。在真实的持久化/数据库体系中，新创建一条流水（`Credit` 或 `Debit`）往往需要遵循严格的系统规约：
-
-- **ID 生成策略**：例如使用雪花算法（Snowflake）、UUIDv7 或者是数据库自增序列。如果直接在 `Account` 内部 `new Credit(...)`，`Account` 就不得不注入或调用 ID 生成器。
-    
-- **审计字段绑定**：交易时间（`transactionDate`）、创建人、版本号（用于乐观锁 `RowVersion`）。
-
-好了，拉回来。最上方的代码里定义的是仓储契约，定义了对业务聚合的读写规范。在ddd分层里，设计用于返回聚合根接口，保证了上层代码（如应用服务 Application Service）操作的都是抽象的领域契约，而不是具体的贫血实体或数据库实体。
-
-方法签名里不仅有 `IAccount`，还带了 `ICredit` 或 `IDebit`，例如： `Task UpdateAsync(IAccount account, ICredit credit, ...)` 这说明该仓储不仅仅是更新一个账户的主表，它在底层设计上：**“存款/取款这种领域行为发生后，不仅要更新账户的余额，还要将新产生的交易流水（Credit/Debit）一并原子化地持久化到数据库中”**。这保证了领域操作的完整性和事务的一致性。
-
-持久化实现层（位于 Infrastructure.PersistenceLayer.SQLServer），我们可以打开 `dddotNet.Infrastructure.PersistenceLayer.SQLServer;`内的Accout看看里面的实现：
-
-
-```cs
-using dddotNet.Domain.Accounts;
-using dddotNet.Domain.Customers;
-
-namespace dddotNet.Infrastructure.PersistenceLayer.SQLServer;
-
-public class Account : Domain.Accounts.Account
-{
-    public Guid CustomerId { get; protected set; }
-
-    protected Account()
-    {
-    }
-
-    public Account(ICustomer customer)
-    {
-        Id = Guid.NewGuid();
-        CustomerId = customer.Id;
-    }
-
-    public void Load(IList<Credit> credits, IList<Debit> debits)
-    {
-        Credits = new CreditsCollection();
-        Credits.Add(credits);
-
-        Debits = new DebitsCollection();
-        Debits.Add(debits);
-    }
-}
-```
-
-基础设施里定义了一个 `Account` 类，它**继承并扩展**了领域层的 `Domain.Accounts.Account`，领域层模型包含了核心的业务规则，比如Deposit存款、Withdraw取款，IsClosingAllowed校验、GetCurrentBalance计算余额。
-
-```cs
-using dddotNet.Domain.ValueObjects;
-using Genocs.Common.CQRS.Events;
-
+```csharp
 namespace dddotNet.Domain.Accounts;
 
 public class Account : IAccount
 {
     public Guid Id { get; protected set; }
-    public CreditsCollection Credits { get; protected set; }
-    public DebitsCollection Debits { get; protected set; }
-
-    public IReadOnlyCollection<IEvent> DomainEvents => throw new NotImplementedException();
-
-    protected Account()
-    {
-        Credits = new CreditsCollection();
-        Debits = new DebitsCollection();
-    }
+    public CreditsCollection Credits { get; protected set; } = new();
+    public DebitsCollection Debits { get; protected set; } = new();
 
     public ICredit Deposit(IEntityFactory entityFactory, PositiveMoney amountToDeposit)
     {
@@ -376,6 +124,7 @@ public class Account : IAccount
 
     public IDebit? Withdraw(IEntityFactory entityFactory, PositiveMoney amountToWithdraw)
     {
+        // 不变量守护：禁止透支，规则只存在于聚合根内部这一处
         if (GetCurrentBalance().LessThan(amountToWithdraw))
             return null;
 
@@ -384,587 +133,494 @@ public class Account : IAccount
         return debit;
     }
 
-    public bool IsClosingAllowed()
-    {
-        return GetCurrentBalance().IsZero();
-    }
+    public bool IsClosingAllowed() => GetCurrentBalance().IsZero();
 
     public Money GetCurrentBalance()
-    {
-        var totalCredits = Credits
-            .GetTotal();
-
-        var totalDebits = Debits
-            .GetTotal();
-
-        return totalCredits
-            .Subtract(totalDebits);
-    }
-
-    public bool IsTransient()
-    {
-        throw new NotImplementedException();
-    }
-
-    public void AddDomainEvent(IEvent @event)
-    {
-        throw new NotImplementedException();
-    }
-
-    public void ClearDomainEvents()
-    {
-        throw new NotImplementedException();
-    }
+        => Credits.GetTotal().Subtract(Debits.GetTotal());
 }
 ```
 
-这里领域模型（Domain Model）里的方法直接接收并调用了 `IEntityFactory`，确实产生了一种**依赖**。但从标准的企业级 DDD 架构来看，这种设计是**刻意且合理**的。我们知道核心原则：
+聚合根同时承担两重角色：
+1. **业务不变量边界**：余额永远由流水计算得出，透支与非零余额销户在源头被拦截。
+2. **数据库事务边界**：一个聚合根的一次状态变更（账户 + 新增流水 + 领域事件）对应一个本地 ACID 事务，要么全部成功，要么全部回滚。
 
->领域层不能依赖基础设施层的具体实现（如 EF Core、数据库驱动、具体的 SQL 拼接等）。
+### 2.3 `IEntityFactory` 的设计意图与工程权衡
 
-回到刚才的基础设施，持久化层，这里定义了一个继承自领域模型的持久化子类，充当领域模型和关系型数据库的适配器。**领域模型中的 `Account`**：为了保证业务逻辑的纯粹性，它可能只需要知道自己属于哪个客户（比如直接持有 `ICustomer` 引用，或者在创建时传入客户对象）。它不关心数据库里有没有 `CustomerId` 这个外键字段。**数据库/SQL Server 中的 `Account` 表**：关系型数据库是一个扁平的表格，它必须要有一个物理字段（`CustomerId` 列）来跟 `Customer` 表建立外键关联。
+注意上面 `Account.Deposit(IEntityFactory entityFactory, ...)` 的参数——为什么聚合根不直接 `new Credit(...)`，而是要传入一个抽象工厂？
 
-通过子类扩展出了 `public Guid CustomerId { get; protected set; }`，让这个类能够完美映射到 SQL Server 的表结构上。
+```csharp
+public interface IEntityFactory
+{
+    ICustomer NewCustomer(SSN ssn, Name name);
+    IAccount NewAccount(ICustomer customer);
+    ICredit NewCredit(IAccount account, PositiveMoney amountToDeposit, DateTime transactionDate);
+    IDebit NewDebit(IAccount account, PositiveMoney amountToWithdraw, DateTime transactionDate);
+}
+```
 
-### 写操作依赖聚合根
+- **模板的设计动机（持久化无知，Persistence Ignorance）**：
 
-之后的一节会讲述高频读和写分离，写操作会有聚合根的参与。这里我会写一下在DDD中，写操作为什么依赖聚合根，聚合根在其中到底充当了什么角色。理论上，聚合根是保证业务数据不变性的边界，是唯一对外的合法入口。
+  领域层的 `Domain.Credit` 不包含数据库外键字段（如 `AccountId`）；基础设施层通过派生类 `SQLServer.Credit : Domain.Credit` 补充 `AccountId` 外键与 ID 生成逻辑。为了让领域层在不引用基础设施类的前提下实例化持久化子类，模板定义了 `IEntityFactory`，运行时由 DI 容器注入 `SQLServer.EntityFactory`。
 
-在没有DDD的传统贫血模型中，写操作可能在Application层或者Controller中，程序员可以在任何地方随便改 `order.Status`，完全不受控制。如果订单还没支付，就直接被改成了“已发货”，数据库也不会拦着你。修改订单状态的规则写在 Service 里，修改订单金额的规则写在另一个 Handler 里。如果规则变了，你要满世界找代码。
+- **工程权衡**：
 
-为了解决问题，DDD要求你通过聚合根来执行写操作，如果你要去修改商品数量，那么外界绝对不能直接绕过Order去修改，聚合根内部已经封装了所有的业务校验逻辑，任何写操作都需要去经过这些校验，应用层出发写操作的时候，要调用唯一的对外修改方法。
+  在多数 .NET 项目中，每次调用领域方法都传入 `IEntityFactory` 会增加接口复杂度。现代 EF Core 支持**影子属性（Shadow Property）**，可在不向领域模型添加外键属性的情况下由 ORM 维护外键，无需额外编写持久化派生类与实体工厂：
 
-其次呢，也是保证事务边界，在数据库的层面，一个聚合根通常对应一个数据库事务，你调用 `order.MarkAsShipped()` 并保存时，EF Core 会把 `Order` 表的状态更新，以及触发的事件，包裹在一个事务里提交，它保证了聚合内部（订单状态、发货时间、触发的事件）是同时成功或同时失败的。绝不会出现“状态改了，但时间没记录”的脏数据。写了之后呢还需要出发一系列的操作比如说通知、扣库存之类的，聚合根在完成状态变更后，会把这个动作记录为领域事件，Genocs框架会保存聚合根时，自动把事件塞进Outbox表，最终发给Worker异步处理。
+```csharp
+// 在 DbContext 的 OnModelCreating 中用 Fluent API 维护外键，Domain 层完全零污染
+modelBuilder.Entity<Account>(b =>
+{
+    b.ToTable("Account");
+    b.HasMany(a => a.Credits)
+     .WithOne()
+     .HasForeignKey("AccountId"); // 影子外键，仅存在于数据库映射层
+});
+```
 
+> **学习要点**：理解 `IEntityFactory` 背后“解耦领域对象创建与持久化细节”的**思想**，但在实际业务选型时优先使用 EF Core 影子属性来降低复杂度。
 
+---
 
-### 高频读和写操作分离
+## 三、应用编排层（Application）：端口适配与垂直切片
 
-现代企业级高并发架构中，CQRS常常使用，读写分离。 在很多严肃的商业系统中，“用 EF Core 处理写，用 Dapper 处理读” 已经成为公认的最佳实践。
+Domain 层负责定义业务规则与不变量，不负责数据加载、事务提交与协议响应。用例流程编排由 **Application 层的 Use Case** 负责。
 
-就用这个样板里的用户充值存款操作里来看：
+### 3.1 Input / Output Port（输入输出端口模式）
 
-入口是AccountsController.cs，控制器非常薄，只负责接收 HTTP 请求参数，构造 DepositInput 并传递给用例。
+本模板没有让 Use Case 直接 `return DepositOutput`，而是采用了严格的 **Port + Presenter** 模式：
 
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Client as HTTP Client
+    participant Ctrl as AccountsController
+    participant UC as Deposit (IUseCase)
+    participant Agg as Account (聚合根)
+    participant Pres as DepositPresenter (IOutputPort)
 
-```cs
+    Client->>Ctrl: PATCH /api/v1/accounts/deposit
+    Ctrl->>UC: ExecuteAsync(DepositInput)
+    UC->>Agg: account.Deposit(factory, amount)
+    UC->>Pres: _outputHandler.Default(DepositOutput)
+    Note right of Pres: 将领域输出转换为 HTTP 200 ViewModel
+    Ctrl-->>Client: return _presenter.ViewModel
+```
+
+- **Controller 极薄**：只做协议反序列化与值对象构造，不写一行 `if/else` 业务分支。
+- **Use Case 与传输协议解耦**：通过 `IOutputPort` 推送结果（`Default` / `Error` / `NotFound`），同一套用例代码无需任何修改，就可以被 REST API、gRPC、CLI 甚至单元测试直接驱动。
+
+```csharp
 [ApiVersion("1.0")]
 [Route("api/v1/[controller]")]
 [ApiController]
-public sealed class AccountsController(IUseCase<DepositInput> depositUseCase, DepositPresenter presenter) : ControllerBase
+public sealed class AccountsController(
+    IUseCase<DepositInput> depositUseCase,
+    DepositPresenter presenter) : ControllerBase
 {
-    private readonly IUseCase<DepositInput> _depositUseCase = depositUseCase;
-    private readonly DepositPresenter _presenter = presenter;
-
-    /// <summary>
-    /// Deposit on an account.
-    /// </summary>
-    /// <response code="200">The updated balance.</response>
-    /// <response code="400">Bad request.</response>
-    /// <response code="500">Error.</response>
-    /// <param name="request">The request to deposit.</param>
-    /// <returns>The updated balance.</returns>
     [HttpPatch("Deposit")]
-    [ProducesResponseType(StatusCodes.Status200OK, Type = typeof(DepositResponse))]
-    [ProducesResponseType(StatusCodes.Status400BadRequest)]
-    [ProducesResponseType(StatusCodes.Status500InternalServerError)]
     public async Task<IActionResult?> DepositAsync([FromBody][Required] DepositRequest request)
     {
-        var depositInput = new DepositInput(request.AccountId, new PositiveMoney(request.Amount));
-
-        await _depositUseCase.ExecuteAsync(depositInput);
-        return _presenter.ViewModel;
+        var input = new DepositInput(request.AccountId, new PositiveMoney(request.Amount));
+        await depositUseCase.ExecuteAsync(input);
+        return presenter.ViewModel;
     }
 }
 ```
 
-然后我们可以打开应用层的UseCase业务编排，看看Deposit.cs ：
+### 3.2 跨层边界模型隔离（Request / Input / Output / Response）
 
-```cs
+同一笔存款请求会依次经过 4 种模型，而不是复用同一个 DTO：
+
+| 模型 | 所属层 | 职责 |
+| :--- | :--- | :--- |
+| `DepositRequest` | WebApi | 承接 HTTP JSON 反序列化与基础格式校验（如 `[Required]`） |
+| `DepositInput` | Application | 携带领域值对象（如 `PositiveMoney`），作为用例的强类型输入 |
+| `DepositOutput` | Application | 用例执行结果的纯领域数据投影，不含 HTTP 状态码 |
+| `DepositResponse` | WebApi（Presenter） | 面向外部调用方的响应契约，与具体接口版本绑定 |
+
+分层映射的目的在于隔离变化：外部 HTTP 字段增删或版本演进只影响 `WebApi` 与 `Presenter`，不会波及 `Application` 与 `Domain`。
+
+### 3.3 架构红线：禁止用例之间互相调用
+
+每个 Use Case 必须是一条**独立的垂直业务切片**，严禁 `UseCaseA` 注入并调用 `UseCaseB`：
+1. **OutputPort 串流风险**：`UseCaseB` 内部调用 `_outputHandler.Default(...)` 会直接污染或覆盖 `UseCaseA` 的输出流，导致 Presenter 产出错误的 `ViewModel`。
+2. **事务边界失控**：每个用例各自调用 `UnitOfWork.SaveAsync()`，嵌套调用会导致内层提前提交、外层失败无法回滚。
+3. **正确复用方式**：多个用例共享的领域逻辑下沉到 **Domain Service** 或 **聚合根方法**；共享的跨服务通知通过 **领域事件** 异步触发。
+
+---
+
+## 四、写路径拆解（Command Side）：强一致事务闭环
+
+在 Clean Architecture + DDD 中，写操作（存款、取款、开户、销户）遵循标准的事务执行流程。以 `Deposit.cs` 为例：
+
+```csharp
 public sealed class Deposit(
-                        IEntityFactory entityFactory,
-                        IOutputPort<DepositOutput> outputHandler,
-                        IAccountRepository accountRepository,
-                        IUnitOfWork unitOfWork,
-                        IServiceBusClient serviceBus) : IUseCase<DepositInput>
+    IEntityFactory entityFactory,
+    IOutputPort<DepositOutput> outputHandler,
+    IAccountRepository accountRepository,
+    IUnitOfWork unitOfWork,
+    IServiceBusClient serviceBus) : IUseCase<DepositInput>
 {
-    private readonly IEntityFactory _entityFactory = entityFactory ?? throw new ArgumentNullException(nameof(entityFactory));
-    private readonly IOutputPort<DepositOutput> _outputHandler = outputHandler ?? throw new ArgumentNullException(nameof(outputHandler));
-    private readonly IAccountRepository _accountRepository = accountRepository ?? throw new ArgumentNullException(nameof(accountRepository));
-    private readonly IUnitOfWork _unitOfWork = unitOfWork ?? throw new ArgumentNullException(nameof(unitOfWork));
-    private readonly IServiceBusClient _serviceBus = serviceBus ?? throw new ArgumentNullException(nameof(serviceBus));
-
     public async Task ExecuteAsync(DepositInput input, CancellationToken cancellationToken = default)
     {
-        var account = await _accountRepository.GetAsync(input.AccountId, cancellationToken);
-        if (account == null)
+        // 1. 通过仓储加载完整聚合根（含历史流水）
+        var account = await accountRepository.GetAsync(input.AccountId, cancellationToken);
+        if (account is null)
         {
-            _outputHandler.Error($"The account {input.AccountId} does not exist or is already closed.");
+            outputHandler.Error($"The account {input.AccountId} does not exist or is already closed.");
             return;
         }
 
-        var credit = account.Deposit(_entityFactory, input.Amount);
+        // 2. 交由聚合根执行领域决策（用例本身不做业务计算）
+        var credit = account.Deposit(entityFactory, input.Amount);
 
-        await _accountRepository.UpdateAsync(account, credit, cancellationToken);
+        // 3. 将状态变更纳入 EF Core ChangeTracker（此时尚未提交事务）
+        await accountRepository.UpdateAsync(account, credit, cancellationToken);
 
-        await _serviceBus.PublishEventAsync(new Contracts.Events.DepositCompleted() { AccountId = input.AccountId, Amount = input.Amount.ToMoney().ToDecimal() }, cancellationToken);
+        // 4. 发布集成事件（借助 Outbox，仅写入同一 DbContext 的 Outbox 表，未发网络请求）
+        await serviceBus.PublishEventAsync(
+            new DepositCompleted { AccountId = input.AccountId, Amount = input.Amount.ToMoney().ToDecimal() },
+            cancellationToken);
 
-        await _unitOfWork.SaveAsync(cancellationToken);
+        // 5. UnitOfWork 统一提交本地 ACID 事务（业务数据 + Outbox 消息原子落盘）
+        await unitOfWork.SaveAsync(cancellationToken);
 
-        DepositOutput output = new DepositOutput(
-            credit,
-            account.GetCurrentBalance());
-
-        _outputHandler.Default(output);
+        // 6. 驱动输出端口，由 Presenter 渲染视图模型
+        outputHandler.Default(new DepositOutput(credit, account.GetCurrentBalance()));
     }
 }
 ```
 
-这个代码比较精彩，可以仔细看，这个代码把输入/输出端口模式使用上了，我们甚至可以直接脱离HTTP上下文，能够被API、GRPC甚至是控制台程序复用。
-它依赖仓储IAccountRepository 获取聚合根，调用聚合根的业务方法 account.Deposit(...)，最后调用 IUnitOfWork.SaveAsync() 统一提交事务。
+### 4.1 工作单元（Unit of Work，`IUnitOfWork`）
 
-```cs
-await _accountRepository.UpdateAsync(...); // 1. 更新
-await _serviceBus.PublishEventAsync(...);  // 2. 发消息到 RabbitMQ/Redis
-await _unitOfWork.SaveAsync(...);          // 3. 提交数据库事务
+在 DDD 与 Clean Architecture 中，**Repository 负责集合语义的对象读写，Unit of Work 负责事务边界的统一提交**，二者职责明确分离：
+
+1. **仓储不负责提交**：`IAccountRepository.AddAsync / UpdateAsync / DeleteAsync` 只将实体变更登记到 `DbContext.ChangeTracker`，内部不调用 `SaveChangesAsync()`。
+2. **统一事务提交点**：`IUnitOfWork` 作为单次用例中唯一的提交入口。当一个用例同时操作多个仓储（如开户时同时写入 `ICustomerRepository`、`IAccountRepository` 以及 Outbox 事件表）时，所有仓储在同一个 DI `Scoped` 生命周期内共享同一个 `GenocsContext` 实例，最终由 `IUnitOfWork.SaveAsync()` 在单个数据库事务中原子提交。
+
+```csharp
+// Application 层定义抽象契约，不依赖 EF Core
+public interface IUnitOfWork
+{
+    Task<int> SaveAsync(CancellationToken cancellationToken = default);
+}
+
+// Infrastructure 层基于 EF Core DbContext 实现
+public sealed class UnitOfWork(GenocsContext context) : IUnitOfWork, IDisposable
+{
+    public Task<int> SaveAsync(CancellationToken cancellationToken = default)
+        => context.SaveChangesAsync(cancellationToken);
+
+    public void Dispose() => context.Dispose();
+}
 ```
 
-如果第二步消息发送成功了，但是第三步的数据库SaveAsyc因为网络抖动或者主键冲突导致失败了，或者是数据库回滚了，那么消费者就会收到存款成功但是没有落库的情况。
+**工程约束**：
+- **生命周期必须为 `Scoped`**：保证同一次请求内的所有仓储与 `UnitOfWork` 持有同一个 `DbContext` 实例；若误注册为 `Transient`，各仓储会拿到不同连接上下文，事务原子性失效。
+- **不在事务内混入外部同步 I/O**：外部 HTTP 调用（如第三方支付、发邮件）不受本地数据库事务管理，应通过 Outbox 移出本地事务之外异步执行。
 
-那么怎么避免这种情况，那么应该使用**事务性发件箱模式**
+### 4.2 领域事件（Domain Events）与集成事件（Integration Events）
+
+模板中同时出现了聚合根的 `DomainEvents` 与 `Contracts.Events.DepositCompleted`，两者定位不同：
+
+| 维度 | 领域事件（Domain Event） | 集成事件（Integration Event） |
+| :--- | :--- | :--- |
+| **传播范围** | 当前服务进程内（同一限界上下文） | 跨进程 / 跨微服务（不同限界上下文） |
+| **定义位置** | `Domain` 层 | 独立的 `Contracts` 契约项目 |
+| **传递机制** | 进程内中介者同步或提交前分发 | `IServiceBusClient` + Outbox + MQ 异步投递 |
+| **一致性语义** | 通常与当前聚合变更处于同一本地事务 | 最终一致性（至少一次投递 + 消费端幂等） |
+
+### 4.3 事务性发件箱（Transactional Outbox）
+
+观察 `Deposit` 用例的第 4 步与第 5 步：如果直接向 RabbitMQ 发布消息再提交数据库事务，当数据库因网络异常或约束冲突发生回滚时，会出现**消息已发出但数据库未落库**的双写不一致问题；反之，若先提交数据库再发消息，则可能出现**落库成功但消息丢失**。
+
+引入 **Transactional Outbox** 后：
+- `PublishEventAsync` 只是往同一个数据库的 `OutboxMessage` 表插入一行待发记录；
+- `UnitOfWork.SaveAsync()` 在**同一个本地事务**里同时提交业务表与 `OutboxMessage` 表；
+- 后台中继线程异步轮询 Outbox 表投递到 MQ（配合消费者幂等处理实现至少一次投递）。
 
 ![](https://pub-dd8e151a60af44cfbe36beaaf0ad54e8.r2.dev/2026/11/1794489749259-ot45q776.webp)
 
-这个在其他笔记里看，请查看[[MassTransitService收件箱模式和跨微服务]]。
+> 完整 Outbox 机制与跨微服务细节可参阅：[[MassTransitService收件箱模式和跨微服务]]。
 
-我们继续来扯读写分离。读写分离在实际软件工程中，通常分为两个阶段演进：
+### 4.4 并发写控制（乐观并发与 `RowVersion`）
 
-1. 第一阶段：应用代码级读写分离（我们刚刚在项目中落地的模式）
-2. 第二阶段：物理数据库级主从分离与异构投影（架构的高并发终局）
+在账户余额这类高竞争写场景下，仅靠聚合根内的余额校验无法阻止并发超扣：若两个取款请求同时读到余额 100 并各取 80，两个请求都会通过内存校验，最终导致余额变为 -60（丢失更新 / Lost Update）。
 
-很多团队以为“读写分离”必须先买两台数据库服务器。其实不然，在同一个物理数据库上把代码层的读写模型彻底分开，就能解决80% 的性能瓶颈。
+在 EF Core + SQL Server 中，标准做法是在聚合根主表上增加并发令牌（`byte[] RowVersion` 配合 `IsRowVersion()`）：
+- EF Core 在生成更新语句时会自动附加版本号条件：`UPDATE Account SET ... WHERE Id = @id AND RowVersion = @originalVersion`；
+- 若并发请求已先一步修改该行，受影响行数为 0，EF Core 抛出 `DbUpdateConcurrencyException`，由上层按业务策略决定重试或返回 `409 Conflict`。
 
+---
+
+## 五、读路径拆解（Query Side）：CQRS 读写分离演进
+
+**领域模型与聚合根仅用于约束写操作的不变量。** 读操作不修改业务状态，无需加载完整聚合树进入 EF Core `ChangeTracker`。若读操作仍经过仓储与聚合根，会带来不必要的对象分配、追踪开销与锁竞争。
+
+因此在 .NET 工程中常见做法是：**写路径使用 EF Core + 聚合根，读路径使用 Dapper + 只读 DTO**。
 
 ```mermaid
 flowchart TD
-    %% 顶部的统一数据库
-    DB[("同一个 SQL Server 数据库")]
-    
-    %% 使用不可见连线把数据库放在上方居中
-    WritePath ~~~ DB
-    DB ~~~ ReadPath
+    DB[("SQL Server 数据库")]
 
-    %% 左侧：写路径 (Command)
-    subgraph WritePath["【写路径 (Command)】"]
+    subgraph WritePath["写路径（Command Side）"]
         direction TB
-        W_Tech["技术栈：EF Core + Outbox"]
-        W_Model["模型：富领域聚合根 (Account)"]
-        W_Flow["流程：查聚合 -> 业务规则校验<br/>-> 产生流水 -> Commit"]
-        
-        W_Tech --- W_Model --- W_Flow
+        W1["技术栈：EF Core + Outbox"]
+        W2["模型：富领域聚合根（Account）"]
+        W3["流程：加载聚合 → 规则校验 → 产生流水 → 事务提交"]
+        W1 --- W2 --- W3
     end
 
-    %% 右侧：读路径 (Query)
-    subgraph ReadPath["【读路径 (Query)】"]
+    subgraph ReadPath["读路径（Query Side）"]
         direction TB
-        R_Tech["技术栈：Dapper 原生 SQL"]
-        R_Model["模型：扁平只读 DTO"]
-        R_Flow["流程：单次复合查询 -> 格式化<br/>-> 立即返回"]
-        
-        R_Tech --- R_Model --- R_Flow
+        R1["技术栈：Dapper 原生 SQL"]
+        R2["模型：扁平只读 DTO（record）"]
+        R3["流程：单次复合查询 → 流式反序列化 → 直接返回"]
+        R1 --- R2 --- R3
     end
 
-    %% 连接线与注释
-    WritePath -->|"写事务：锁行、强校验"| DB
-    DB -->|"读会话：WITH NOLOCK、极速出"| ReadPath
+    WritePath -->|"写事务：行锁、强一致"| DB
+    DB -->|"读查询：WITH NOLOCK、零追踪"| ReadPath
 
-    %% 样式美化（可选，让图表看起来更专业）
-    style DB fill:#f9f9f9,stroke:#333,stroke-width:2px
     style WritePath fill:#fff3e0,stroke:#ff9800,stroke-width:2px
     style ReadPath fill:#e3f2fd,stroke:#2196f3,stroke-width:2px
 ```
 
-为什么 Dapper 能做到比纯 EF Core 快数倍，AccountQueries.cs:22-42中的轮询：
+### 5.1 应用代码级读写分离（第一阶段：单库即可落地）
 
+读用例 `GetAccountDetails` 完全绕过 `IAccountRepository` 与 `Account` 聚合根，直接依赖只读查询端口 `IAccountQueries`：
 
-```cs
-/// <summary>
-/// 基于 Dapper 的高性能账户只读查询实现（CQRS Read Side）.
-/// 绕过领域聚合与实体追踪，直接执行原生 SQL 查询出只读 DTO.
-/// </summary>
-public sealed class AccountQueries(GenocsContext context) : IAccountQueries
+```csharp
+public sealed class GetAccountDetails(
+    IOutputPort outputHandler,
+    IAccountQueries accountQueries) : IUseCase<GetAccountDetailsInput>
 {
-    private readonly GenocsContext _context = context ?? throw new ArgumentNullException(nameof(context));
-
-    public async Task<AccountDetailsDto?> GetAccountDetailsAsync(Guid accountId, CancellationToken cancellationToken = default)
+    public async Task ExecuteAsync(GetAccountDetailsInput input, CancellationToken cancellationToken = default)
     {
-        // 关系型数据库环境（如 SQL Server）：使用 Dapper 执行原生 SQL 高速读取
-        if (_context.Database.IsRelational())
+        var dto = await accountQueries.GetAccountDetailsAsync(input.AccountId, cancellationToken);
+        if (dto is null)
         {
-            const string sql = @"
-                SELECT a.Id AS AccountId
-                FROM Account a WITH (NOLOCK)
-                WHERE a.Id = @AccountId;
-
-                SELECT 'Credit' AS Description, Amount, TransactionDate
-                FROM Credit WITH (NOLOCK)
-                WHERE AccountId = @AccountId
-
-                UNION ALL
-
-                SELECT 'Debit' AS Description, Amount, TransactionDate
-                FROM Debit WITH (NOLOCK)
-                WHERE AccountId = @AccountId
-                ORDER BY TransactionDate ASC;";
-
-            var connection = _context.Database.GetDbConnection();
-            if (connection.State != ConnectionState.Open)
-            {
-                await connection.OpenAsync(cancellationToken);
-            }
-
-            var command = new CommandDefinition(sql, new { AccountId = accountId }, cancellationToken: cancellationToken);
-            using var multi = await connection.QueryMultipleAsync(command);
-
-            var accountExists = await multi.ReadSingleOrDefaultAsync<Guid?>();
-            if (accountExists == null)
-            {
-                return null;
-            }
-
-            var rawTransactions = (await multi.ReadAsync<RawTransactionRecord>()).ToList();
-
-            decimal balance = 0;
-            var transactions = new List<TransactionItemDto>(rawTransactions.Count);
-            foreach (var item in rawTransactions)
-            {
-                if (string.Equals(item.Description, "Credit", StringComparison.OrdinalIgnoreCase))
-                {
-                    balance += item.Amount;
-                }
-                else if (string.Equals(item.Description, "Debit", StringComparison.OrdinalIgnoreCase))
-                {
-                    balance -= item.Amount;
-                }
-
-                transactions.Add(new TransactionItemDto(item.Description, item.Amount, item.TransactionDate));
-            }
-
-            return new AccountDetailsDto(accountId, balance, transactions);
+            outputHandler.NotFound($"The account {input.AccountId} does not exist.");
+            return;
         }
 
-        // 非关系型（例如 EF Core InMemory 单元测试）环境的平滑兼容
-        var account = await _context.Accounts
-            .AsNoTracking()
-            .FirstOrDefaultAsync(a => a.Id == accountId, cancellationToken);
-
-        if (account == null)
-        {
-            return null;
-        }
-
-        var credits = await _context.Credits
-            .AsNoTracking()
-            .Where(c => c.AccountId == accountId)
-            .ToListAsync(cancellationToken);
-
-        var debits = await _context.Debits
-            .AsNoTracking()
-            .Where(d => d.AccountId == accountId)
-            .ToListAsync(cancellationToken);
-
-        var fallbackTransactions = credits
-            .Select(c => new TransactionItemDto("Credit", c.Amount.ToMoney().ToDecimal(), c.TransactionDate))
-            .Concat(debits.Select(d => new TransactionItemDto("Debit", d.Amount.ToMoney().ToDecimal(), d.TransactionDate)))
-            .OrderBy(t => t.TransactionDate)
+        var transactions = dto.Transactions
+            .Select(t => new Transaction(t.Description, t.Amount, t.TransactionDate))
             .ToList();
 
-        decimal fallbackBalance = fallbackTransactions.Sum(t => t.Description == "Credit" ? t.Amount : -t.Amount);
+        outputHandler.Default(new GetAccountDetailsOutput(dto.AccountId, dto.CurrentBalance, transactions));
+    }
+}
+```
 
-        return new AccountDetailsDto(accountId, fallbackBalance, fallbackTransactions);
+底层 `AccountQueries` 利用 Dapper 的三个特性把读取开销压到极低：
+1. **单次复合查询（`QueryMultipleAsync`）**：把“查账户是否存在”和“查合并后的存取款流水”拼在一次网络往返中完成。
+2. **`WITH (NOLOCK)` 消除读写阻塞**：避免写事务的排他锁（X 锁）卡住高频查询（需结合业务容忍度使用，强一致账务对账场景慎用）。
+3. **零 `ChangeTracker` 开销**：直接流式反序列化为只读 `record`，并保留 `IsRelational()` 分支平滑兼容 InMemory 单元测试。
+
+```csharp
+public sealed class AccountQueries(GenocsContext context) : IAccountQueries
+{
+    public async Task<AccountDetailsDto?> GetAccountDetailsAsync(
+        Guid accountId,
+        CancellationToken cancellationToken = default)
+    {
+        if (!context.Database.IsRelational())
+            return await GetInMemoryFallbackAsync(accountId, cancellationToken);
+
+        const string sql = """
+            SELECT a.Id AS AccountId FROM Account a WITH (NOLOCK) WHERE a.Id = @AccountId;
+
+            SELECT 'Credit' AS Description, Amount, TransactionDate FROM Credit WITH (NOLOCK) WHERE AccountId = @AccountId
+            UNION ALL
+            SELECT 'Debit'  AS Description, Amount, TransactionDate FROM Debit  WITH (NOLOCK) WHERE AccountId = @AccountId
+            ORDER BY TransactionDate ASC;
+            """;
+
+        var conn = context.Database.GetDbConnection();
+        if (conn.State != ConnectionState.Open) await conn.OpenAsync(cancellationToken);
+
+        using var multi = await conn.QueryMultipleAsync(
+            new CommandDefinition(sql, new { AccountId = accountId }, cancellationToken: cancellationToken));
+
+        if (await multi.ReadSingleOrDefaultAsync<Guid?>() is null) return null;
+
+        var rows = (await multi.ReadAsync<RawTransactionRecord>()).ToList();
+        var balance = rows.Sum(r => r.Description == "Credit" ? r.Amount : -r.Amount);
+        var items = rows.Select(r => new TransactionItemDto(r.Description, r.Amount, r.TransactionDate)).ToList();
+
+        return new AccountDetailsDto(accountId, balance, items);
     }
 
     private sealed record RawTransactionRecord(string Description, decimal Amount, DateTime TransactionDate);
 }
 ```
 
-QueryMultipleAsync绕过领域聚合根和仓储，专门用于高频读取，  复合查询：把查账户主表和流水表合并为一条 SQL，网络往返（Round-Trip）从 2 次减为 1 次；WITH (NOLOCK) 脏读提示：在 SQL Server 中，写事务默认会给行或页加排他锁（X 锁）。普通 SELECT 会被阻塞挂起。加上 WITH (NOLOCK)后，读请求不再等待锁释放，彻底杜绝读写互锁； 零 ChangeTracker 开销：纯 ADO.NET 流式反序列化为只读 record，不产生多余的对象状态树。
+### 5.2 架构演进：物理主从分离与异构读模型投影
 
-因为我们已经把接口拆成了 IAccountRepository 和 IAccountQueries，改造连接串变得轻而易举：
+因为接口已经在代码层拆成了 `IAccountRepository`（写）与 `IAccountQueries`（读），后续扩展**用例层一行代码都不用改**：
 
-```
-1. 配置两个独立的连接字符串（appsettings.json）：
-"ConnectionStrings": {
-  "MasterConnection": "Server=sql-master;Database=dddotNet;...",
-  "SlaveConnection": "Server=sql-slave-readonly;Database=dddotNet;..."
-}
+- **第二阶段（物理主从分离）**：在 `appsettings.json` 配置 `MasterConnection`（写库）和 `SlaveConnection`（只读从库），DI 组装时让 `GenocsContext` 走主库、`AccountQueries` 走从库即可。
+- **第三阶段（异构读模型投影）**：Worker 监听 Outbox 发出的 `DepositCompleted` 事件，把组装好的账户宽表实时写入 **Redis**（毫秒级读取）或 **Elasticsearch**（复杂检索），彻底释放关系型数据库读压力。
+- **应对主从延迟 / 最终一致性**：用户刚存完 100 元刷新页面如果读到旧副本，常见解法有三类：
+  1. **写后回传**：写接口直接返回最新 `CurrentBalance`，前端用返回值局部更新；
+  2. **短时粘滞读主**：写后几秒内对当前用户/账户的读请求路由到主库；
+  3. **版本号校验**：读模型带聚合版本号，客户端按版本判断是否需要等待同步。
 
-2. 依赖注入时分别绑定：
-  • GenocsContext（EF Core 写库）绑定 MasterConnection；
-  • AccountQueries（Dapper 读库）连接 SlaveConnection。
-3. 业务层和用例代码仍然一行都不用改！
-```
+---
 
-架构闭环：基于 MassTransit Outbox 的“异构读模型投影”：
+## 六、基础设施层（Infrastructure）：持久化适配与组合根
 
-最极致的读写分离，甚至连关系型数据库的从库都不用，而是异构存储，写操作：由 EF Core 写 SQL Server，保证账户账目的强一致性；读模型（Read Projection）：
+面向对象模型（聚合根、值对象）与关系型数据库（二维表）之间存在**对象-关系阻抗失配（Object-Relational Impedance Mismatch）**。Infrastructure 层负责在两者之间完成映射与适配。
 
-• 这时，我们刚刚配置的 MassTransit Outbox 派上了巨大用场
-• 当出款/存款成功后，Outbox 投递了 DepositCompleted 事件；
-• 后台服务（Worker）监听到这个事件，直接把最新的账户信息更新到 Redis 或 Elasticsearch中！
+### 6.1 持久化映射机制
 
-这时候需要关注一个叫做主从延迟的问题：
+1. **持久化适配子类**：在 `Infrastructure.PersistenceLayer.SQLServer` 中继承领域模型，补充物理外键 `CustomerId` 与用于从数据库水合（Rehydrate）流水集合的 `Load()` 方法：
+   ```csharp
+   public class Account : Domain.Accounts.Account
+   {
+       public Guid CustomerId { get; protected set; }
+       protected Account() { }
 
-前端读请求AccountQueries 直接从 Redis（几毫秒极速读取） 或 Elasticsearch（秒级复杂搜索） 取出组装好的 DTO 返回，主库完全零读压力。用户存了 100块钱，提交成功后页面自动刷新，一查余额，发现钱居然没多？（因为主库写完了，从库还没同步过来，用户读到了旧副本）。
+       public Account(ICustomer customer)
+       {
+           Id = Guid.NewGuid();
+           CustomerId = customer.Id;
+       }
 
-可以实现写后回传，存钱接口在执行成功时，直接把最新的 CurrentBalance 放在 HTTP Response里带回前端，前端用本地数据更新页面。或者短暂强制读主库。
-
-最后可以看出的是，领域层和聚合根都是专门为了写操作而生的，读操作不需要经过聚合根，可以直接在用例层直接调查询服务直奔数据库查出DTO。读操作不改变任何业务状态，所以也不需要做任何防御和规则校验。强行走聚合根，纯属浪费 CPU 和内存。
-
-读用例（GetAccountDetails.cs）：
-
-```cs
-/// <summary>
-/// 获取账户详情用例（CQRS 读路径）.
-/// 通过 IAccountQueries 直接读取扁平只读模型，完全绕过领域聚合根与 EF Core 仓储.
-/// </summary>
-public sealed class GetAccountDetails(IOutputPort outputHandler, IAccountQueries accountQueries) : IUseCase<GetAccountDetailsInput>
-{
-    private readonly IOutputPort _outputHandler = outputHandler ?? throw new ArgumentNullException(nameof(outputHandler));
-    private readonly IAccountQueries _accountQueries = accountQueries ?? throw new ArgumentNullException(nameof(accountQueries));
-
-    public async Task ExecuteAsync(GetAccountDetailsInput input, CancellationToken cancellationToken = default)
-    {
-        var accountDto = await _accountQueries.GetAccountDetailsAsync(input.AccountId, cancellationToken);
-
-        if (accountDto == null)
-        {
-            _outputHandler.NotFound($"The account {input.AccountId} does not exist or is not processed yet.");
-            return;
-        }
-
-        var transactions = accountDto.Transactions
-            .Select(t => new Transaction(t.Description, t.Amount, t.TransactionDate))
-            .ToList();
-
-        GetAccountDetailsOutput output = new GetAccountDetailsOutput(
-            accountDto.AccountId,
-            accountDto.CurrentBalance,
-            transactions);
-
-        _outputHandler.Default(output);
-    }
-}
-```
-
-读操作真的很清晰，我们来看看写操作呢。
-
-写操作在Clean Archticture中 + DDD 中，需要绝对可信，任何一个写操作比如充值、提现、开户、转账，都需要按照6个步骤来运转：
-
-1. 输入校验和便捷转换： Controller -> DepositInput -> 值对象；
-2. 然后加载聚合根，IAccountRepository.GetAsync；
-3. 聚合根业务决策与规则守护：account.Deposit / Withdraw 校验不变性；
-4. 状态变更追踪：EF Core ChangeTracker 标记 Added/Modified；
-5. 事件借壳入库：`_serviceBus.PublishEventAsync 进入 Outbox`；
-6. 原子事务提交： `_unitOfWork.SaveAsync` 一揽子提交；
-7. 视图呈现输出：Presenter 输出给前端。
-
-我们来看当前项目的 Deposit.cs：
-
-```cs
-   public async Task ExecuteAsync(DepositInput input, CancellationToken cancellationToken = default)
-    {
-        // 【步骤 1 & 2：从档案库提取聚合根】
-        // 仓储去数据库里把账户记录以及历史流水全部加载出来，在内存中还原出完整的富领域对象
-        var account = await _accountRepository.GetAsync(input.AccountId, cancellationToken);
-        if (account == null)
-        {
-            _outputHandler.Error($"The account {input.AccountId} does not exist.");
-            return;
-        }
-
-        // 【步骤 3：聚合根内部进行业务决策（核心领域层）】
-        // 注意：用例本身不做业务计算！它把钱交给 account 自己去算、去校验！
-        // 如果是 Withdraw（取款），account 会在这里检查余额够不够，透支直接被拦截
-        var credit = account.Deposit(_entityFactory, input.Amount);
-
-        // 【步骤 4：挂入仓储与变更追踪】
-        await _accountRepository.UpdateAsync(account, credit, cancellationToken);
-
-        // 【步骤 5：发布事件（进入我们刚刚配置的 MassTransit Outbox）】
-        // 此时不发网络请求，而是将待发事件作为一条记录放进同一个 DbContext 内存中
-        await _serviceBus.PublishEventAsync(new DepositCompleted() { ... }, cancellationToken);
-
-        // 【步骤 6：本地数据库事务原子落盘】
-        // 触发 BEGIN TRANSACTION，业务流水 + Outbox 消息同时写入 SQL Server
-        await _unitOfWork.SaveAsync(cancellationToken);
-
-        // 【步骤 7：通过 Presenter 驱动返回】
-        _outputHandler.Default(new DepositOutput(credit, account.GetCurrentBalance()));
-    }
-```
-
-`_accountRepository` 是依赖注入进来的，实现是namespace dddotNet.Infrastructure.PersistenceLayer.SQLServer.Repositories;中的AccountRepository类：
-
-```cs
-namespace dddotNet.Infrastructure.PersistenceLayer.SQLServer.Repositories;
-
-public sealed class AccountRepository(GenocsContext context) : IAccountRepository
-{
-    private readonly GenocsContext _context = context ?? throw new ArgumentNullException(nameof(context));
-
-    public async Task AddAsync(IAccount account, ICredit credit, CancellationToken cancellationToken = default)
-    {
-        await _context.Accounts.AddAsync((Account)account, cancellationToken);
-        await _context.Credits.AddAsync((Credit)credit, cancellationToken);
-    }
-
-    public async Task DeleteAsync(IAccount account, CancellationToken cancellationToken = default)
-    {
-        var accountEntity = (Account)account;
-
-        // 纳入 EF Core 变更追踪（由 UnitOfWork.SaveAsync 原子提交事务，杜绝提前物理删除）
-        var credits = await _context.Credits
-            .Where(e => e.AccountId == accountEntity.Id)
-            .ToListAsync(cancellationToken);
-
-        var debits = await _context.Debits
-            .Where(e => e.AccountId == accountEntity.Id)
-            .ToListAsync(cancellationToken);
-
-        _context.Credits.RemoveRange(credits);
-        _context.Debits.RemoveRange(debits);
-        _context.Accounts.Remove(accountEntity);
-    }
-
-    public async Task<IAccount?> GetAsync(Guid id, CancellationToken cancellationToken = default)
-    {
-        var account = await _context.Accounts
-            .SingleOrDefaultAsync(a => a.Id == id, cancellationToken);
-
-        if (account == null)
-        {
-            return null;
-        }
-
-        // 纯异步查询流水，彻底消除线程池同步阻塞，并透传 cancellationToken
-        var credits = await _context.Credits
-            .Where(e => e.AccountId == id)
-            .ToListAsync(cancellationToken);
-
-        var debits = await _context.Debits
-            .Where(e => e.AccountId == id)
-            .ToListAsync(cancellationToken);
-
-        account.Load(credits, debits);
-
-        return account;
-    }
-
-    public async Task UpdateAsync(IAccount account, ICredit credit, CancellationToken cancellationToken = default)
-        => await _context.Credits.AddAsync((Credit)credit, cancellationToken);
-
-    public async Task UpdateAsync(IAccount account, IDebit debit, CancellationToken cancellationToken = default)
-        => await _context.Debits.AddAsync((Debit)debit, cancellationToken);
-}
-
-```
-
-销户操作与销户事件被牢牢锁定在同一个本地 ACID事务中，杜绝了“数据已删但事件丢失”或“事件发了但数据未删”；
-
-在面向对象（C#）和关系型数据库（SQL Server）之间存在著名的“对象-关系阻抗失配（Object-Relational ImpedanceMismatch）”。这个 GenocsContext 做的，就是把纯洁优雅的 DDD 领域模型，无缝翻译成冰冷死板的数据库二维表。
-
-我们在领域层使用的是强类型的值对象（Value Object），而不是裸露的基础类型：
-
-• 客户身份证不是 string，而是 SSN；
-• 客户姓名不是 string，而是 Name；
-• 账户流水金额不是 decimal，而是 PositiveMoney（保证绝对非负）。
-
- SQL Server 根本不认识 C# 的 PositiveMoney 类，数据库列只认 DECIMAL(18,2)！上下文的作用：
- 
-```cs
+       public void Load(IList<Credit> credits, IList<Debit> debits)
+       {
+           Credits = new CreditsCollection(); Credits.Add(credits);
+           Debits = new DebitsCollection();   Debits.Add(debits);
+       }
+   }
+   ```
+2. **值对象映射（`ValueConverter`）**：SQL Server 只认 `DECIMAL(18,2)`，不认 `PositiveMoney`，通过 `HasConversion` 透明互转：
+   ```csharp
    modelBuilder.Entity<Credit>()
-        .Property(b => b.Amount)
-        .HasConversion(
-            v => v.ToMoney().ToDecimal(),  // 写入数据库时：把 PositiveMoney 对象转为 decimal 存入列
-            v => new PositiveMoney(v));     // 从数据库读出时：把 decimal 自动 new 成 PositiveMoney 实体
-```
+       .Property(b => b.Amount)
+       .HasConversion(
+           v => v.ToMoney().ToDecimal(), // 写入：领域值对象 → decimal
+           v => new PositiveMoney(v));   // 读出：decimal → 领域值对象
+   ```
+3. **仓储只管追踪，事务归 `UnitOfWork`**：`AccountRepository` 的 `AddAsync` / `UpdateAsync` / `DeleteAsync` **一律不调用 `SaveChangesAsync()`**，只把变更挂入 `DbContext` 的 `ChangeTracker`。这样无论是存款还是销户（同时删流水、删账户、写 Outbox 事件），都由 `IUnitOfWork.SaveAsync()` 在同一个事务中原子提交。
 
-最后要记住的是用例之间不能相互依赖，否则这种做法在架构上被严格定性为反模式（Anti-Pattern）。我们要做的是让每个用例就像一条独立的垂直业务切片，如果用例之间相调用，就是牵一发动全身了；每个用例都有自己的输入输出端口，如果用例A使用用例B，B的`_outputHandler.Default(...)` 就会直接冲垮 A 的输出流，导致web控制器拿到错误的viewModel。
+### 6.2 组合根（Composition Root）与数据库韧性
 
-我们一定要保证CQRS读写边界的纯洁。
-## 消息队列与弹性通信
+在 `WebApi` 的扩展方法 `SQLServerInfrastructureExtensions.cs` 中，所有抽象接口被统一绑定到 SQL Server 实现（**依赖倒置的最终闭环**——未来换 PostgreSQL 只需替换这一处注册）：
 
-• Rebus.RabbitMq (10.1.1)：轻量级服务总线框架 Rebus 的 RabbitMQ 传输实现，用于事件驱动和异步解耦。
-• Azure.Messaging.ServiceBus (7.20.1) / Microsoft.Azure.ServiceBus (5.2.0)：Azure 服务总线集成（在 Worker 中）。
-• Microsoft.Extensions.Http.Polly (10.0.7)：提供 HTTP 请求重试、熔断与超时等弹性策略。
-• Refit.HttpClientFactory (10.1.6)：类型安全的声明式 REST HTTP 客户端。
+```csharp
+services.AddScoped<IEntityFactory, EntityFactory>();
+services.AddScoped<IUnitOfWork, UnitOfWork>(); // Scoped：单次 HTTP 请求共享同一事务上下文
+services.AddScoped<IAccountRepository, AccountRepository>();
+services.AddScoped<ICustomerRepository, CustomerRepository>();
 
-在现代的云原生和微服务架构中，服务间的通信分为两张网，一个是异步的网，（消息队列 Message Queue）：负责跨服务解耦、削峰填谷、事件驱动；一个是同步的网，HTTP远程调用，负责实时数据拉取，但必须配备弹性策略（Polly +Refit）作为保护措施，防止网络雪崩。 
-
-这个模板里，消息队列流转覆盖了契约定义、事件发布到异步消费的完整闭环。在用例层，业务代码通过注入抽象接口 IServiceBusClient 发布事件：
-
-```cs
-await _serviceBus.PublishEventAsync(new DepositCompleted { ... }, cancellationToken);
-```
-
-底层正是由我们前面配置的 MassTransit Outbox 拦截并伴随本地数据库事务原子落盘，随后由后台线程送入 RabbitMQ。
-
-消费者Worker时独立常驻的进程消费。打开独立进程项目 dddotNet.Worker， 查看处理器 RegistrationCompletedHandler.cs：
-
-```cs
-    public class RegistrationCompletedHandler(ILogger logger) : IHandleMessages<RegistrationCompleted>
-    {
-        public async Task Handle(RegistrationCompleted message)
+services.AddDbContext<GenocsContext>(options =>
+    options.UseSqlServer(
+        configuration.GetConnectionString("DefaultConnection"),
+        b =>
         {
-            _logger.LogInformation("用户开户成功，异步执行邮件发送与风控，CreditId: {0}", message.CreditId);
-        }
-    }
+            b.MigrationsAssembly("dddotNet.Infrastructure");
+            b.EnableRetryOnFailure(); // 瞬时网络抖动自动重试
+        }));
 ```
 
-核心价值：用户的开户请求在 WebApi 几十毫秒内就响应了；发邮件、建积分档案等耗时操作全部丢给 Worker在后台慢慢消费，系统抗洪能力直接上了一个台阶。
+这里的三个工程细节值得特别注意：
+1. **`EnableRetryOnFailure` 与 `ExecutionStrategy` 必须成对使用**：开启连接重试后，任何手动迁移或显式事务都必须包在 `context.Database.CreateExecutionStrategy().Execute(...)` 内，否则 EF Core 会抛出策略冲突异常。
+2. **Scoped `UnitOfWork` 切忌包裹外部 HTTP 调用**：如果在一个 `UnitOfWork` 事务里先调第三方支付 API、再 `SaveChangesAsync()`，第三方成功但本地落库失败就会产生账实不符——外部副作用应拆到 Outbox 异步处理。
+3. **启动自动迁移 vs CI/CD 独立迁移**：模板在启动时用 `MigrationLock` 防止多线程并发跑 `Database.Migrate()`，这仅适合本地开发或单机演示。**生产环境多副本部署时，应禁用启动自动迁移**，改为在 CI/CD 流水线中通过 `dotnet ef database update` 或迁移包（Migration Bundle）独立执行。
 
-同步通信支柱：弹性通信（Polly + Refit），当微服务不得不通过 HTTP 同步调用第三方外部服务（如银行网关、第三方订单服务）时，网络可能会抖动、超时、甚至下游直接宕机。项目使用了 Refit（声明式客户端） + Polly 来保证 HTTP 调用
+---
+
+## 七、跨服务通信：异步事件总线与同步弹性 HTTP
+
+分布式系统中的跨进程通信通常分为异步事件驱动与同步 HTTP 调用两类：
+
+### 7.1 异步通信（事件驱动解耦）：Service Bus + Worker
+
+- **作用**：WebApi 仅完成核心事务落库并快速返回；发邮件、风控审计、积分入账、读模型更新等非核心耗时操作交由独立进程 `dddotNet.Worker` 异步消费，实现服务解耦与流量削峰。
+- **技术选型**：模板支持 `Rebus`（轻量、接入 `Rebus.RabbitMq`）、`MassTransit` 或 `Azure.Messaging.ServiceBus`，用例层只依赖抽象接口 `IServiceBusClient`。
+
+```csharp
+// dddotNet.Worker 独立消费进程
+public class RegistrationCompletedHandler(ILogger<RegistrationCompletedHandler> logger)
+    : IHandleMessages<RegistrationCompleted>
+{
+    public Task Handle(RegistrationCompleted message)
+    {
+        logger.LogInformation("开户成功，异步执行欢迎邮件与风控检查，CreditId: {CreditId}", message.CreditId);
+        return Task.CompletedTask;
+    }
+}
+```
+
+### 7.2 同步通信（实时远程调用）：Refit + Polly
+
+当业务需要同步调用外部 REST 服务时，直接手写 `HttpClient` 存在样板代码多、缺少容错保护的问题。模板采用 **Refit + Polly** 组合：
 
 ![](https://pub-dd8e151a60af44cfbe36beaaf0ad54e8.r2.dev/2026/11/1794489703830-ox3p23mc.webp)
 
-这里用了声明式HTTP客户端Refit，传统写法需要 new HttpClient、手动拼接 URL、手动序列化 JSON、判断 StatusCode，代码极其冗长。而在本项目中，查看 IOrderApi.cs：
+- **Refit（声明式强类型客户端）**：像定义本地接口一样声明远程 API，编译期自动生成代理实现，彻底告别手拼 URL 与反序列化样板代码：
+  ```csharp
+  [Headers("Accept: application/json")]
+  public interface IOrderApi
+  {
+      [Get("/orders")]
+      Task<ApiResponse<PagedOrdersDto>> GetOrdersAsync(
+          [AliasAs("page")] int pageIndex,
+          [AliasAs("size")] int pageSize,
+          CancellationToken cancellationToken = default);
+  }
+  ```
+- **Polly（弹性策略）**：挂载在 `HttpClientFactory` 管道上，防止下游故障引发级联失败：
+  - **超时（Timeout）**：为单次远程调用设置上限，防止慢请求耗尽线程池；
+  - **重试（Retry + 指数退避 + 抖动）**：针对幂等请求与瞬时故障（5xx / 网络超时）自动重试；
+  - **熔断（Circuit Breaker）**：下游持续失败时进入断路状态并快速失败（Fail-Fast），待恢复窗口后再试探放行。
 
+---
 
-```cs
-    [Headers("Accept: application/json", "Authorization: Bearer xxxx")]
-    public interface IOrderApi
-    {
-        [Get("/orders")]
-        Task<HttpResponseMessage> GetOrdersAsync([AliasAs("page")] int pageIndex, [AliasAs("size")] int pageSize);
-    }
+## 八、工程化底座与生产治理
 
-```
+Clean Architecture 模板不仅关注代码分层，还内置了一整套开箱即用的生产治理工具链。
 
-如同写本地接口一样声明远程 API，编译时自动生成高性能的 REST 客户端。
+### 8.1 Genocs 组件分工
 
+| 组件包 | 归属层级 | 核心职责 |
+| :--- | :--- | :--- |
+| `Genocs.Common` | Domain / Contracts | 实体、聚合根基类、CQRS 事件/命令契约、通用扩展 |
+| `Genocs.Logging` | WebApi / Worker | 结构化日志（Serilog 封装）、统一日志字段与上下文关联 |
+| `Genocs.Telemetry` | WebApi / Worker | OpenTelemetry 链路追踪（Traces）与指标收集（Metrics） |
+| `Genocs.WebApi.OpenApi` | WebApi | OpenAPI / Swagger 文档自动生成与多版本聚合展示 |
 
-## API 与运行宿主（API Management & Host）
+### 8.2 API 演进与灰度发布
 
-在 Host.csproj 中：
+- **API 多版本控制（`Asp.Versioning.Mvc.ApiExplorer`）**：通过 `[ApiVersion("1.0")]` 与路由 `/api/v1/...` 支持并行维护多个接口版本，避免破坏老客户端兼容。
+- **功能开关（`Microsoft.FeatureManagement.AspNetCore`）**：将“代码部署”与“功能上线”解耦，支持按配置、时间窗口或用户比例灰度放量，出现异常可秒级关闭而无需回滚镜像。
+- **报表导出（`EPPlus`）**：宿主层按需承载 Excel 等纯呈现/导出能力，不侵入领域层。
 
-• Asp.Versioning.Mvc.ApiExplorer (8.1.1)：RESTful API 多版本控制与 Swagger 探索支持。
-• Microsoft.FeatureManagement.AspNetCore (4.5.0)：功能开关（Feature Flags）管理。
-• EPPlus (8.5.4)：Excel 报表生成与导出处理。
+### 8.3 健康检查与可观测性
 
-## 健康检查与监控（HealthChecks & Diagnostics）
+- **健康探针（`AspNetCore.HealthChecks.RabbitMQ` / `.Uris`）**：在 K8s 环境下区分两类探针：
+  - **Liveness（`/health/live`）**：仅检查进程本身是否死锁/崩溃，不检查外部依赖（防止 RabbitMQ 抖动导致 K8s 误杀所有 Pod）；
+  - **Readiness（`/health/ready`）**：检查 SQL Server、RabbitMQ 及关键下游 URI 是否就绪，未就绪时临时摘除流量。
+- **云原生遥测（`Microsoft.ApplicationInsights.Kubernetes` + OpenTelemetry）**：自动附带 Pod / Node / Namespace 元数据，将 HTTP 入口、EF Core SQL、MQ 消费串联在同一条 `TraceId` 下。
 
-			• AspNetCore.Hea lthChecks.RabbitMQ (9.0.0) & AspNetCore.HealthChecks.Uris (9.0.0)：健康检查端点探针。
-• Microsoft.ApplicationInsights.Kubernetes (8.0.1)：K8s 环境下的 Application Insights 遥测强化。
+### 8.4 全局代码质量与分层测试金字塔
 
+- **编译期统一规范**：通过根目录 `Directory.Build.props` 向所有子项目统一注入 `Roslynator.Analyzers`（代码异味与性能建议）与 `StyleCop.Analyzers`（代码风格强制校验），无需在每个 `.csproj` 重复配置。
+- **天然契合 Clean Architecture 的测试分层（xUnit）**：
+  1. **Domain 单元测试（最快、最多）**：零 Mock、零数据库，直接 `new` 聚合根与值对象，验证所有业务不变量（如透支拦截、非零余额禁止销户）。
+  2. **Application 用例测试**：Mock `IAccountRepository`、`IUnitOfWork`、`IOutputPort`，验证编排顺序、异常分支与事件发布。
+  3. **Infrastructure / WebApi 集成测试**：使用 EF Core `InMemory` 或 `Testcontainers`（真实 SQL Server 容器），验证 `ValueConverter`、Dapper SQL 语法与完整 HTTP 端到端链路。
 
-## 全局代码质量与测试（Build & Tests）
+---
 
+## 九、复盘与自检（Active Recall）
 
+读完后可以合上笔记，试着用自己的话回答下面 5 个问题，检验是否真正掌握了这套架构的核心脉络：
 
-• 通过 Directory.Build.props 全局注入：
-	• Roslynator.Analyzers (4.15.0)：C# 静态代码分析与优化建议。
-	• StyleCop.Analyzers (1.2.0-beta.556)：代码规范与风格审查。
-• 单元测试与集成测试：
-	• xunit (2.9.3) & Microsoft.NET.Test.Sdk (18.5.1)
-
+1. **依赖法则**：为什么 `IAccountRepository` 定义在 `Application` 层，而实现放在 `Infrastructure` 层？如果反过来会破坏什么？
+2. **聚合根 vs 读模型**：同样是查询余额，为什么 `Withdraw`（取款）必须通过 `IAccountRepository` 加载完整的 `Account` 聚合根，而 `GetAccountDetails`（查详情）却可以直接用 Dapper 绕过聚合根？
+3. **一致性边界**：在 `Deposit` 用例中，如果去掉 Outbox，把 `PublishEventAsync` 写在 `SaveAsync` 之前或之后，分别会产生哪两种数据不一致？
+4. **架构权衡**：模板用 `IEntityFactory` + 持久化派生类解决外键污染，现代 EF Core 还可以怎么用更轻量的方式达到同样效果？
+5. **用例隔离**：为什么严禁 `UseCaseA` 直接调用 `UseCaseB`？如果两者的确有复用需求，应该把公共逻辑下沉到哪里？
