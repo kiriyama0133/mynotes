@@ -4,6 +4,7 @@ tags:
   - maf
   - agent
   - plugin
+  - architecture
 ---
 maf是 semantic kernel 和 autogen 的继任者，由微软的同一批团队打造，于 2026 年 4 月正式 GA。它并非从零开始的新框架，而是将 AutoGen 的**简洁 Agent 抽象**与 SK 的**企业级工程底座**（会话状态管理、类型安全、执行过滤器、遥测等）深度融合的产物。
 
