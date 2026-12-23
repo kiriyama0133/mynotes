@@ -356,7 +356,7 @@ export function connect<T extends PropTypes>(
 }
 ```
 
-service是正在运行的状态机实例，normalize是用于规范化不同框架所需DOM属性和事件处理器。service根据machine创建并运行实例，然后 `connect` 把 service 转换成一个普通对象，也就是组件 API：
+service是正在**运行的状态机实例**，normalize是用于**规范化不同框架所需DOM属性和事件处理器**。service根据machine创建并运行实例，然后 `connect` 把 service 转换成一个普通对象，也就是组件 API：
 
 ```ts
 increment: () => send({ type: 'INCREMENT' })
@@ -531,4 +531,8 @@ Value 稍微特殊一点：
 这样，整个调用过程就可以串联起来，模拟用户点击+按钮的时候，会发生：
 
 用户点击increment，React收到了DOM的onClick事件，然后ark wrapper中api.getIncrementProps()中提供的事件处理器会被执行；之后connect发力，调用`send({ type: 'INCREMENT' })`；zag machine收到了`INCREMENT` 事件，检查 `canIncrement` Guard；条件满足，执行Action，执行 `context.set('value', value => value + 1)`；React Adaper订阅到机器的更新，驱动machine重新渲染；然后ark wrapper更新，connect重新读取状态，Value显示新数值，Increment更新disabled状态。
+
+## 后续的学习：
+
+![](https://pub-dd8e151a60af44cfbe36beaaf0ad54e8.r2.dev/2026/12/1798011813576-nm6d4omj.webp)
 
