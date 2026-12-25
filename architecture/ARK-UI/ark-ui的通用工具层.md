@@ -222,4 +222,71 @@ getRootNode: env?.value.getRootNode
 
 ID 工具负责生成和管理这些关联标识，保证组件内部的 ARIA 关系能够正确建立。
 
+## 注册和序列化
+
+ark-ui针对热键提供了相应的工具集，核心是一组基于 `@zag-js/hotkeys` 构建的无头组合式函，用于在 Vue 应用中注册、管理、序列化和读取键盘快捷键。它本身不提供任何 UI，只负责处理键盘事件的监听、匹配与状态管理。
+
+我们可以注册单个快捷键，用核心方法useHostkey：
+
+```ts
+import { useHotkey } from '@ark-ui/vue'
+
+useHotkey({
+  hotkey: 'mod+K', // mod 在 macOS 解析为 Command，其他平台为 Control
+  action: () => openSearch(),
+})
+```
+
+这是最基础的注册入口。它会在组件挂载时注册命令，并在卸载时自动清理监听器。
+
+还可以批量注册，**`useHotkeys`**。有一组命令需要注册时，使用 `useHotkeys`。每个命令必须包含 `hotkey` 和 `action`，同时可以附带 `id`、`label`、`category` 等元数据，供命令面板使用。
+
+```ts
+const routes = [
+  { id: 'home', hotkey: 'G > H', label: 'Home' },
+  { id: 'settings', hotkey: 'G > S', label: 'Settings' },
+]
+
+useHotkeys({
+  commands: routes.map(route => ({
+    ...route,
+    action: () => navigate(route.id),
+  })),
+})
+```
+
+Arkui用 > 符号来声明案件序列，例如 `'G > H'` 表示先按 `G`，再按 `H`。序列的有效性受时间窗口限制。默认超时时间为 **1000 毫秒（1秒）**，可通过 `sequenceTimeoutMs` 选项调整（例如设为 `600`）。
+
+热键工具会按照顺序追踪按键，只有第二个按键在序列窗口内达到的时候才会触发，如果超时，序列状态会自动重置，不会有任何动作发生。
+
+序列和普通组合键（如 `mod+K`）共享同一套注册与匹配管线，不需要特殊的 API。
+
+### 原理
+
+Hotkeys 工具默认在 **`document`** 上监听键盘事件。按键事件发生的时候，它会将事件与已注册的命令进行匹配，并执行对应的 `action`。你也可以通过 `options.target` 将监听范围限定到特定的 DOM 子树。
+
+所有`useHotkey` / `useHotkeys` 调用都注册到一个共享的store里面，当然也可以自定义store，用`createHotkeyStore()` 可以创建一个独立的 Store，用于隔离特定模块的快捷键。
+
+命令可以声明 `scopes`（如 `['editor']`），它只会在对应作用域激活时响应。通过 `store.setScope('editor')` 可以批量切换当前活跃的快捷键集合。
+
+scopes作用域完全独立于ui组件的属性，
+
+并且ark还很好地解决了冲突策略，当两个命令声明了相同的快捷键的时候，`conflictBehavior` 决定如何处理：
+
+`'warn'`（默认，保留两者并警告）、`'replace'`（后者覆盖前者）、`'allow'`（静默保留两者）或 `'error'`（拒绝第二个）。
+
+表单输入还有兼容，在默认情况下，单键快捷键在input、textarea、select中会被忽略，避免去干扰正常的打字，但是带有修饰键的快捷键比如ctrl+s这种，在表单内还是可以触发，因为这在文字编辑里依然是保存的预期行为，单间快捷键可通过 `options.enableOnFormTags: true` 显式开启。
+
+Ark UI 还提供了一组用于读取注册状态、构建命令面板或录制快捷键的方法：
+
+| 方法                                       | 作用                                                                                                    |
+| ---------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| **`useHotkeyRegistrations`**             | 返回当前 Store 中所有已注册的命令及其元数据，**命令面板直接渲染这个列表即可**，无需维护第二份数据源。[](https://ark-ui.com/docs/utilities/hotkeys) |
+| **`usePressedKeys` / `useIsKeyPressed`** | 实时追踪当前正被按住的键，适用于 `Shift` 扩选等需要感知“按住状态”的交互。[文档](https://ark-ui.com/docs/utilities/hotkeys)             |
+| **`useHotkeyRecorder`**                  | 录制用户按下的组合键或序列，用于实现“点击重新绑定快捷键”的设置界面。[文档](https://ark-ui.com/docs/utilities/hotkeys)                    |
+| **`useFormatHotkey` / `usePlatform`**    | 根据当前平台（macOS / Windows / Linux）格式化快捷键的显示文本（如将 `mod+K` 渲染为 `⌘ K` 或 `Ctrl K`），并避免 SSR 水合不一致。            |
+
+
+
+
 
