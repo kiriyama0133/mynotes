@@ -537,6 +537,197 @@ public sealed record AgentTurnRuntime(
 
 我们定义了运行时能力工厂和运行时句柄，RuntimeFactory不仅仅是对象工厂，还是agent turn的运行时环境装配的边界。
 
+`MafTurnRuntimeFactory`
+
+```cs
+/// <summary>
+/// 基础设施层回合运行期工厂：
+/// 集中承担 IChatClient 构建、工具与 MCP 解析、MAF 中间件管道装配和 <see cref="IAgentRunner"/> 构造，
+/// 使 <see cref="AgentTurnRunner"/> 彻底与 AI SDK / MAF 隔离。
+/// </summary>
+public sealed class MafTurnRuntimeFactory(
+    IAiClientProvider clientProvider,
+    IAiSettings aiSettings,
+    IEnumerable<IAgentTool> serverTools,
+    IClientToolBroker clientToolBroker,
+    IChatMessageContextTrimmer defaultContextTrimmer,
+    ITokenEstimator tokenEstimator,
+    ILogger logger,
+    IMcpToolProvider? mcpTools = null) : IAgentTurnRuntimeFactory
+{
+    private readonly AgentAgentFactory _agentFactory = new(
+        serverTools.ToList(),
+        clientToolBroker,
+        mcpTools,
+        defaultContextTrimmer,
+        tokenEstimator,
+        logger);
+
+    public async Task<AgentTurnRuntime> CreateAsync(
+        PreparedAgentTurn turn,
+        string connectionId,
+        int? requestedMaxRounds,
+        int? requestedMaxContextTokens,
+        IChatEventPublisher eventPublisher,
+        CancellationToken cancellationToken)
+    {
+        var maxRounds = requestedMaxRounds is > 0
+            ? Math.Min(requestedMaxRounds.Value, AgentTurnRunner.MaxRoundsCeiling)
+            : AgentTurnRunner.DefaultMaxRounds;
+
+        var config = aiSettings.Current;
+        var rawClient = clientProvider.CreateClient(config);
+        var adapter = clientProvider.ResolveAdapter(config.Endpoint, config.ModelId);
+        var effectiveBudget = requestedMaxContextTokens is > 0
+            ? requestedMaxContextTokens
+            : adapter.InputTokenBudget is > 0
+                ? adapter.InputTokenBudget
+                : null;
+
+        var state = new AgentTurnState(adapter, effectiveBudget, maxRounds);
+        var capabilities = await _agentFactory.ResolveCapabilitiesAsync(connectionId, turn.ProjectId, cancellationToken);
+
+        ChatClientAgent BuildAgent(
+            string name,
+            string? instructions,
+            Func<string, bool>? toolFilter,
+            int rounds,
+            IChatMessageContextTrimmer? contextTrimmerOverride = null)
+        {
+            IReadOnlyList<IAgentTool> activeTools = toolFilter is null
+                ? capabilities.Tools
+                : capabilities.Tools.Where(t => toolFilter(t.Definition.Name)).ToList();
+
+            return _agentFactory.CreateAgent(
+                name,
+                instructions,
+                rawClient,
+                activeTools,
+                rounds,
+                state,
+                eventPublisher,
+                contextTrimmerOverride ?? defaultContextTrimmer);
+        }
+
+        var overheadTokens = EstimateOverheadTokens(capabilities);
+
+        return new AgentTurnRuntime(
+            ModelId: config.ModelId,
+            State: state,
+            AgentRunner: new MafAgentRunner(BuildAgent),
+            McpServerInstructions: capabilities.McpServerInstructions,
+            AvailableToolNames: capabilities.Tools.Select(t => t.Definition.Name).ToList(),
+            SystemAndToolOverheadTokens: overheadTokens);
+    }
+
+    private int EstimateOverheadTokens(ResolvedAgentCapabilities capabilities)
+    {
+        var tokens = tokenEstimator.EstimateText(capabilities.McpServerInstructions);
+        foreach (var tool in capabilities.Tools)
+        {
+            tokens += tokenEstimator.EstimateText(tool.Definition.Name);
+            tokens += tokenEstimator.EstimateText(tool.Definition.Description);
+            if (tool.Definition is AIFunction fn)
+            {
+                tokens += tokenEstimator.EstimateText(fn.JsonSchema.GetRawText());
+            }
+        }
+
+        return tokens;
+    }
+}
+
+```
+
+
+CreateAsync 不是直接注入固定的IChatClient，而是从`IAiSettings` 获取当前 AI 配置；根据当前配置创建 `IChatClient`；根据 Endpoint 和 ModelId 解析对应的 ProviderAdapter；根据 Adapter 和请求参数计算上下文预算。
+
+这意味着模型客户端不是在 `AgentTurnRunner` 中固定创建的，而是在每次 Turn 创建运行时的时候，根据当前配置解析。这是**模型运行环境动态确定。**
+
+并且根据链接和项目的动态解析工具的能力也是有的：
+
+```cs
+var capabilities = await _agentFactory.ResolveCapabilitiesAsync(
+    connectionId,
+    turn.ProjectId,
+    cancellationToken);
+```
+
+继续看 `AgentAgentFactory.ResolveCapabilitiesAsync()`：
+
+```cs
+var mcpFunctions = mcpTools is not null
+    ? await mcpTools.ResolveToolsAsync(cancellationToken)
+    : [];
+
+var mcpGuidance = mcpTools?.GetActiveServerInstructions() ?? [];
+
+var tools = serverTools
+    .Where(t => t.IsAvailable)
+    .Concat(mcpFunctions.Select(fn =>
+        (IAgentTool)new McpFunctionAgentTool(fn)))
+    .Concat(clientToolBroker.Resolve(connectionId, projectId))
+    .ToList();
+```
+这样三个来源的工具就可以收集在一起：服务端工具、MCP工具、客户端的工具。注意最后一项，它不是简单地把所有客户端工具注入 Agent，而是通过 `connectionId` 和 `projectId` 获取当前执行环境可用的工具。
+
+因此，不同连接、不同项目，可以解析出不同的工具集合。
+
+在 `MafTurnRuntimeFactory.CreateAsync()` 内部，定义了一个局部委托：
+
+```cs
+ChatClientAgent BuildAgent(
+    string name,
+    string? instructions,
+    Func<string, bool>? toolFilter,
+    int rounds,
+    IChatMessageContextTrimmer? contextTrimmerOverride = null)
+{
+    IReadOnlyList<IAgentTool> activeTools = toolFilter is null
+        ? capabilities.Tools
+        : capabilities.Tools
+            .Where(t => toolFilter(t.Definition.Name))
+            .ToList();
+
+    return _agentFactory.CreateAgent(
+        name,
+        instructions,
+        rawClient,
+        activeTools,
+        rounds,
+        state,
+        eventPublisher,
+        contextTrimmerOverride ?? defaultContextTrimmer);
+}
+```
+
+`BuildAgent` 捕获了当前 Turn 的运行时对象：
+
+- `rawClient`：当前模型客户端。
+- `capabilities.Tools`：当前连接和项目解析出的工具集合。
+- `state`：当前 Turn 的状态。
+- `eventPublisher`：当前 Turn 的事件发布器。
+- `defaultContextTrimmer`：默认上下文裁剪器。
+
+但它并没有立即创建一个固定的 `ChatClientAgent`。它是把一个**可以根据调用参数构建 Agent 的委托**交给 `MafAgentRunner`：
+
+```cs
+AgentRunner: new MafAgentRunner(BuildAgent)
+```
+```cs
+var agent = agentBuilder(
+    request.AgentName,
+    request.Instructions,
+    request.ToolFilter,
+    request.MaxRounds);
+```
+
+也就是说，真正执行某次 Agent 请求时，才根据 `AgentRunRequest` 中的信息构建对应的 `ChatClientAgent`，这样同一个Turn内，可以有不同的Agent请求
+
+![](https://pub-dd8e151a60af44cfbe36beaaf0ad54e8.r2.dev/2026/12/1798360351939-953z4vpg.webp)
+
+它们可以共享同一个 Turn 的模型客户端、状态和事件发布器，但拥有不同的名称、指令、工具子集和执行轮数。
+
 `IAgentRunner`解决了怎么去执行一个Agent，`IAgentTurnRuntimeFactory`解决了如何为一次Turn准备完整的Agent运行环境。
 
 Infrastructure 创建了真正的 MAF Agent，但返回给 Application 的不是 `ChatClientAgent`，而是 `AgentTurnRuntime`。
