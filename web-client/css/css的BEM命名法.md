@@ -14,13 +14,13 @@ BEM 是 `Block__Element--Modifier` 的命名规范，我们经常会在嵌套语
 |**E**|Element|元素，块的一部分|`.block__element`|
 |**M**|Modifier|修饰符，块或元素的状态/变体|`.block--modifier`|
 
-我们之前在css优先级里讲过块级元素有哪些（有自己的语义。比如 `.header`、`.button`、`.card`、`.menu`。），这里不复述：
+> 注意区分概念：BEM 中的 **Block（块）** 指的是**独立的功能组件或模块**（例如 `.header`、`.button`、`.card`、`.menu`），可以单独存在并在不同地方复用；它**不是** CSS 布局里的「块级元素 / 块级盒子」（`display: block`），像 `.button`、`.badge` 这类行内/行内块组件同样可以作为 Block。
 
 ```html
 <div class="card">...</div>
 ```
 
-元素是块级元素内的组成部分，不能脱离块级元素单独使用，需要用下划线，必须说你可以用一个下划线来连接：
+**Element（元素）** 是 Block 内部的组成部分，在语义上依赖所属的 Block，不能脱离它单独存在，使用**双下划线 `__`** 连接：
 
 ```html
 <div class="card">

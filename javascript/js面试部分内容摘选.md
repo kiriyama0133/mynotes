@@ -1,5 +1,5 @@
 ---
-date: 2026-12-10
+date: 2026-10-12
 tags:
   - javascript
 ---
@@ -258,12 +258,23 @@ E在B之前，因为await恢复是微任务，setTimeout是宏任务，我们分
 
 刚才讲了同步、异步方法的细节，现在来讲讲执行上下文，这个是理解JS运行原理的核心，await、事件循环、this、变量查找都建立在执行上下文。
 
-执行上下文是代码执行的环境，记录了： 变量环境（var、函数声明）、词法环境（let、const、块级作用域）、this绑定（当前函数的this指向）、外部环境引用（作用域链，用于变量查找）、代码类型（全局、函数、eval）。 每一次函数调用，都会创建一个新的执行上下文。
+根据ECMA，js里有三种上下文，分别是全局执行上下文、函数执行上下文、Eval执行上下文。它们描述了js代码在不同执行环境下如何被执行的问题。
 
-我们知道，js有三种上下文，分别是全局上下文，这个是脚本加载的时候创建的，是整个脚本的顶层代码。然后是函数上下文，每次调用函数的时候创建。最后是Eval上下文，eval()调用的时候会创建，很少使用。
+全局上下文只有一个，是脚本创建的时候创建的，是脚本的顶层代码。
 
-全局上下文只有一个，函数上下文每次调用都会调用新建。‘
+```js
+var name = "Alice";
 
+let age = 20;
+
+function sayHello() {
+    console.log("Hello");
+}
+
+console.log(name);
+```
+
+当 JavaScript 开始执行这个 Script 时，会建立全局执行上下文。
 
 ```
 1. 创建阶段
@@ -281,103 +292,146 @@ E在B之前，因为await恢复是微任务，setTimeout是宏任务，我们分
    └── 函数返回，上下文出栈
 ```
 
-我举例一段代码：
+词法环境管理通过词法声明(let、const)创建的绑定和函数声明等。变量环境里管理了var等变量声明所建立的绑定，规范中它是一种词法环境记录。ThisBinding确定了当前执行上下文里的this指向，这是帮助理解的简化示意。实际规范结构还涉及环境记录、外部环境引用等细节。
 
-```
-function a() {
-  console.log('a')
-  b()
-}
-
-function b() {
-  console.log('b')
-  c()
-}
-
-function c() {
-  console.log('c')
-}
-
-a()
-```
-
-上下文栈的变化：
-```
-1. 全局上下文入栈
-   [全局]
-
-2. 调用 a()，a 的上下文入栈
-   [全局, a]
-
-3. a 里调用 b()，b 的上下文入栈
-   [全局, a, b]
-
-4. b 里调用 c()，c 的上下文入栈
-   [全局, a, b, c]
-
-5. c 执行完，c 出栈
-   [全局, a, b]
-
-6. b 执行完，b 出栈
-   [全局, a]
-
-7. a 执行完，a 出栈
-   [全局]
-
-8. 全局执行完，全局出栈
-   []
-```
+另外，浏览器经典 Script 和 ECMAScript Module 的全局环境行为并不完全相同。例如，模块顶层的 `this` 是 `undefined`。
 
 然后我们来聊聊执行上下文和作用域链的关系：
 
 ```js
-function outer() {
-  const a = 1
+const a = 10;
 
-  function inner() {
-    const b = 2
-    console.log(a + b)  // 3
-  }
+function foo() {
+    const b = 20;
 
-  inner()
+    function bar() {
+        const c = 30;
+
+        console.log(a, b, c);
+    }
+
+    bar();
 }
+
+foo();
 ```
 
-用全局的视角来看，outer函数里包裹一个innre函数，inner的执行上下文（变量环境有b: 2，词法环境有b: 2）里面应该是找不到a的，那么他就会沿着作用域向上寻找，它找到了outer上下文的词法环境（变量环境a:1，外部引用->全局上下文）。
+作用域链就是执行上下文的外部引用链，变量查找会沿着这条链向上寻找。执行foo的时候会创建一个函数执行上下文；执行bar的时候又会创建一个新的函数执行上下文：
 
-作用域链就是执行上下文的外部引用链，变量查找会沿着这条链向上寻找。
+![](https://pub-dd8e151a60af44cfbe36beaaf0ad54e8.r2.dev/2026/12/1798373765743-chsgdw1p.webp)
 
-再来深入一点点，刚才我们说了变量环境和词法环境，这两个都是决定变量存放地方和查找、可访问的概念。
+bar在执行的时候：
 
-```
-执行上下文
-├── 词法环境（Lexical Environment）
-│   ├── 环境记录（Environment Record）
-│   │   ├── 声明式环境记录（let、const、class、函数声明）
-│   │   └── 对象环境记录（with、global 的 var）
-│   └── 外部环境引用（outer）
-│
-├── 变量环境（Variable Environment）
-│   └── 环境记录（主要放 var、函数声明）
-│
-└── this 绑定
+```ts
+console.log(a, b, c);
 ```
 
-词法环境由环境记录、外部环境引用组成，环境记录存放的是let const class 函数声明 catch参数组成。外部环境记录指向外部词法环境，形成了作用域链。全局词法环境的外部引用指向null。块级词法环境的外部引用指向全局词法环境。
+引擎需要解析三个标识符，c在当前函数的词法环境里找到；b在当前环境里没有，沿着外部环境可以找到foo的词法环境；a如果继续向外，最终在全局词法环境里可以找得到。
 
-var和函数声明进入的是变量环境，是因为var和let/const的作用域规则不同，var的作用域是函数级，变量会提升，初始化为undefined，如果是全局的话，会挂载到window上，let/const作用域是块级，可以提升但是不会初始化（TDZ，这个我们了解过），不会挂载到window。
+这就是我们熟悉的**作用域链**。
 
-变量查找顺序
+**作用域链主要由词法环境之间的外部环境引用构成，而不是简单地由当前执行上下文栈决定。**
 
-当代码里访问一个变量 `x`：
+也就是说，函数在哪里定义，决定了它的外部词法环境；函数在哪里调用，并不会直接改变它的作用域链。
+
+所以不要把执行上下文栈和作用域链给混淆了。
+
+```ts
+const name = "Global";
+
+function foo() {
+    const name = "Foo";
+
+    function bar() {
+        console.log(name);
+    }
+
+    return bar;
+}
+
+const fn = foo();
+
+function baz() {
+    const name = "Baz";
+    fn();
+}
+
+baz();
+```
+
+显而易见是输出Foo，因为先找到Foo嘛，`bar` 定义在 `foo` 内部，它的外部词法环境引用指向 `foo` 的词法环境。即使 `bar` 在 `baz` 中被调用，它也不会把自己的外部词法环境切换成 `baz`。
+
+这正是词法作用域与动态作用域的区别。
+
+既然了解了执行上下文在函数调用的时候创建的，但函数的作用域却是在函数定义的时候确定的，这两个时间点不同。这会引出三个重要机制：
+
+1. 函数对象创建时，如何保存它的外部词法环境？
+2. 函数执行时，如何创建新的函数词法环境？
+3. `[[Environment]]` 内部槽和 `LexicalEnvironment` 之间是什么关系？
+
+首先，保存外部的词法环境，先看例子：
+
+```ts
+const a = 10;
+
+function foo() {
+    const b = 20;
+
+    function bar() {
+        console.log(a, b);
+    }
+
+    return bar;
+}
+
+const fn = foo();
+fn();
+```
+
+当js执行到了bar的函数声明时候，会创建对应的函数对象。从规范模型来看，这个函数对象有一个非常重要的内部槽：
+
+```js
+[[Environment]]
+```
+
+它用来保存函数创建的时候所在的词法环境，因此，概念上可以这样理解：
+
+![](https://pub-dd8e151a60af44cfbe36beaaf0ad54e8.r2.dev/2026/12/1798387915681-zpvxsqvk.webp)
+
+事实上，可以把词法环境之间的`[[OuterEnv]]` 引用想象成一个单向链表：
+
 
 ```
-1. 先查当前词法环境的环境记录
-2. 找不到 → 查当前变量环境的环境记录
-3. 找不到 → 沿词法环境的外部引用往上找
-4. 找不到 → 沿变量环境的外部引用往上找
-5. 到全局还找不到 → ReferenceError
+bar.[[Environment]]
+       │
+       ▼
+foo 的 LexicalEnvironment
+       │
+       ▼
+Global LexicalEnvironment
+       │
+       ▼
+      null
 ```
+
+所以链表是一个好的概念模型但不是规范强制的底层数据结构。
+
+下一个问题：函数执行时，如何创建新的函数词法环境？
+
+例如：
+
+```js
+function foo(x) {
+    const a = 10;
+    let b = 20;
+
+    console.log(a, b);
+}
+
+foo(100);
+```
+
+执行`foo(100)` 时，会创建一个新的函数执行上下文，并建立相应的函数词法环境。函数调用本身就是会创建新的函数词法环境，不需要块级作用域等情况。
 
 块级作用域实现
 
@@ -389,6 +443,7 @@ var和函数声明进入的是变量环境，是因为var和let/const的作用�
 ```
 
 每进入一个代码块{}，就会创建一个新的词法环境。
+
 ```
 外层词法环境
   ├── 环境记录: {}
@@ -408,10 +463,9 @@ for (var i = 0; i < 3; i++) {
 // 输出：3 3 3
 ```
 
-var i 是函数级作用域，只有一个i，从结构上来看，全局执行上下文下是变量环境，变量环境里有i: 3（循环结束）。三个setTimeout回调在循环结束后执行，此时i = 3，三个闭包引用的是同一个i。而let在for循环中，每次迭代会创建一个新的词法环境，并复制上一轮的变量值。
+最后的问题：`[[Environment]]` 内部槽和 `LexicalEnvironment` 之间是什么关系？
 
->[!tip] **`let` 的“每次声明创建新绑定”语义，既导致了“不能重复声明”，也导致了“`for` 循环每轮新环境”。两者是同一规则的两个表现，不是因果关系。**
-
+`[[Environment]]` **是函数对象的一个内部槽，它保存着函数创建时所在的词法环境；**`LexicalEnvironment` **则是执行上下文的一个组成部分，表示当前代码执行时使用的词法环境。**
 
 函数作用域的实现
 
@@ -488,7 +542,7 @@ new Function()和 Function()效果一样，都返回新函数，这个是Functio
 
 arguments是普通函数内部自动可用的一个**类数组对象**，包含了调用该函数时候传入的所有实参，他不是数组，但是长得像数组，可以按索引访问，也有length属性。
 
-```
+```js
 function foo(a, b) {
     console.log(arguments);        // [1, 2, 3]（类数组）
     console.log(arguments.length); // 3
@@ -504,404 +558,414 @@ foo(1, 2, 3);
 
 ### call实现
 
+call的原有ts类型定义为：
 
 ```ts
-export {}
+/**
+ * Calls a method of an object, substituting another object for the current object.
+ * @param thisArg The object to be used as the current object.
+ * @param argArray A list of arguments to be passed to the method.
+ */
+call(this: Function, thisArg: any, ...argArray: any[]): any;
+```
+
+先写个简单实现：
+
+```ts
+declare global {
+  interface Function {
+    mycall: (this: Function, thisArg: this, ...args: any[]) => any;
+  }
+}
+
+Function.prototype.mycall = function
+  (
+    this: Function,
+    thisArg: any,
+    ...args: any[]
+  ) {
+  const key = Symbol('function')
+  thisArg = thisArg ?? globalThis
+  thisArg[key] = this
+  try {
+    return thisArg[key](...args)
+  } finally {
+    delete thisArg[key]
+  }
+}
+```
+
+请注意，我们的实现可以给函数调用，但是Object不能调用它，因为Object是全局构造函数。疑？Object也带了个函数啊，是的，确实是可以调用，LSP提醒也确实告诉我们里面有mycall可以用，但是你去调用就会发生有趣的事情。
+
+
+```ts
+Object.mycall(null, null)
+```
+
+
+![](https://pub-dd8e151a60af44cfbe36beaaf0ad54e8.r2.dev/2026/12/1798389957650-y1rrz0jv.webp)
+
+Object本身是一个函数对象，可以访问mycall，但是我们第一个参数应该是thisArg，第二个参数才是后续普通参数才对。
+
+看我们一开始定的参数，this是Function，表示调用mycall的时候，接受者应该是个函数对象，thisArg这里的this是多态this类型，表示参数类型是当前接受者的具体类型。
+
+例如：
+
+```ts
+Object.mycall(null, null);
+```
+
+此时接收者是 `Object`，所以 `thisArg` 被要求是 `Object` 构造函数的类型，而不是 `null`。但我们希望 `call` 的第一个普通参数可以是任意值，包括 `null`、数字、字符串和对象。
+
+所以这里应该写成：
+
+```ts
+export {};
 
 declare global {
   interface Function {
-    customBind(thisArg: any, ...args: any[]): (...innerArgs: any[]) => any
+    mycall: (this: Function, thisArg: any, ...args: any[]) => any;
   }
 }
-
-Function.prototype.customBind = function (thisArg: any, ...args: any[]) {
-  const originalFn = this
-
-  if (typeof originalFn !== 'function') {
-    throw new TypeError('Function.prototype.customBind is not a function')
-  }
-
-  function boundFn(...innerArgs: any[]) {
-    const totalArgs = args.concat(innerArgs)
-
-    // new 调用：忽略 thisArg，执行 new originalFn
-    if (new.target) {
-      return new (originalFn as any)(...totalArgs)
-    }
-
-    // 普通调用：绑定 thisArg
-    return originalFn.apply(thisArg, totalArgs)
-  }
-
-  // 不设置 boundFn.prototype，保持和原生 bind 一致
-  return boundFn
-}
-
-// 测试
-const obj = {
-    name: "John",
-    sayHello: function() {
-        console.log(`Hello, ${this.name}`);
-    }
-}
-const sayHello = obj.sayHello.customBind(obj);
-sayHello(); // Hello, John
-const sayHello2 = obj.sayHello.bind(obj);
-sayHello2(); // Hello, John
 ```
 
-这里实现非常简单，唯一有些新的是new.target属性，这个是ES6引入的原属性，只能在函数内部使用，值取决于函数怎么被调用。
+随后这个调用就可以实现了，第一个参数就是Object，是当前调用的目标函数，两个null，一个传递给目标函数的this，一个传递给目标函数的第一个普通参数。
 
-如果一个函数是new Foo()这样被调用的话，那么new.target代表Foo函数本身，如果是Foo()调用的话，那么new.target代表undefined，所以说这个是用来区分构造调用和普通调用。
+这个可以当做教学版本，但是不等价与原生的call，原生的call还可以正确处理严格模式下的this；不需要临时向目标对象添加属性。
 
-如果调用方式是：
+这是因为原生 `call` 最终调用的是函数对象内部的 `[[Call]]` 机制，而不是通过临时属性模拟调用。
 
-```js
-const BoundPerson = Person.customBind({name: 'ignored'})
-const p = new BoundPerson('real')
+总之总之！ call允许我们将函数对象本身和函数执行时期的this绑定解耦，使得调用者能够在调用的时候指定函数执行时候的this。
 
-而不能写成：
-if (this instanceof boundFn) {
-  return new originalFn(...totalArgs)
-}
-```
-这里的调用方式会让new.target为BoundPerson，这样thisArgs就会被忽略了。如果写成了下面那种样子，this在new调用的时候是新创建的对象，它的原型是boundFn.prototype，如果boundFn.prototype是undefined，instanceof就会报错。
+这个可以说就是bind的反向似的，我们马上来讲讲bind
 
-### call
+### bind的实现
 
-call的作用是立即调用一个函数，并手动指定函数内部的this指向，参数是逐个传入的。
+bind是提前指定this，返回一个新的函数，如
 
-```js
-function greet(greeting, punctuation) {
-  console.log(`${greeting}, ${this.name}${punctuation}`)
-}
-
-const user = { name: '张三' }
-
-greet.call(user, 'Hello', '!')  // 'Hello, 张三!'
-```
-
-我们自己的实现大致如下：
 ```ts
-export {}
+const sayHello = say.bind(person);
 
-declare global {
-    interface Function {
-        customCall: (thisArgs : any, ...args: any[]) => any
-    }
-}
+sayHello("Alice");
+sayHello("Bob");
+```
 
-Function.prototype.customCall = function(thisArgs, ...args) {
-    thisArgs = thisArgs ?? globalThis
-    if (typeof thisArgs !== 'object' && typeof thisArgs !== 'function') {
-        thisArgs = Object(thisArgs)
-    }
-    const tempKey = Symbol('temp')
-    thisArgs[tempKey] = this
-    try{
-        return thisArgs[tempKey](...args)
-    } finally {
-        delete thisArgs[tempKey]
-    }
+原来的method不会变，但是bind创建的新的函数对象；新函数内部保存原函数和预先绑定的this，以后调用新函数的时候，自动使用之前绑定的this。
+
+![](https://pub-dd8e151a60af44cfbe36beaaf0ad54e8.r2.dev/2026/12/1798390910088-tk4bymti.webp)
+
+我们可以从底层的视角来看看 bind 的实现机制。
+
+规范中的 Bound Function 会保存几个关键内部状态：
+
+- `[[BoundTargetFunction]]`：原始函数。
+- `[[BoundThis]]`：预先绑定的 this 值。
+- `[[BoundArguments]]`：预先绑定的参数。
+
+总之，**Bound Function 保存的是调用所需的绑定信息。** 就像一个封装了目标方法、绑定了状态和参数的委托对象 **C#** `Func<>`
+
+`Func<>` 可以保存一个可调用的函数引用，并通过 `Invoke` 执行。如果我们要模仿一下的话，可以这样写：
+
+```cs
+Func<string, string> Bind(
+    Func<object, string, string> target,
+    object thisArg,
+    string greeting)
+{
+    return name => target(thisArg, $"{greeting} {name}");
 }
 ```
 
-apply和call有一点细致差别，仅仅是传递的非...args而是没展开的数组，直接传入 `[...args]`即可。
+这就很接近bind的思想了。
+
+不过要记住：C# 委托的 `Target` 和 JavaScript 的 `[[BoundThis]]` 并不完全相同，后者是专门用于函数调用 `this` 绑定的内部槽。
+
+实现：
+
+```ts
+Function.prototype.mybind =
+  function (this: Function, thisArg: any, ...argArray: any[]) {
+    const target = this
+    const boundThis = thisArg
+      const boundFn = function (...boundArgs : any[]) {
+        return Reflect.apply(target, boundThis, [...boundArgs, ...argArray])
+      }
+    return boundFn
+}
+
+```
+
+这里用`Reflect.apply`，是为了直接调用目标函数，并明确传递 `this` 和参数列表。
+
+Reflect是js里提供的一个内置对象，和我们之前学习的`Function.prototype.call/apply/bind` 有很深的关系。它提供了一组方法，能让我们显式、统一的方式来执行js的底层对象操作。
+
+其中的 `Reflect.apply` 和 `Reflect.construct`，恰好对应我们刚才讨论的两种函数调用机制。
+
+原生的bind还支持new调用绑定函数，这其实是 `bind` 实现中一个非常重要的区别。`new` **调用会忽略 Bound Function 保存的** `[[BoundThis]]`**。**
+
+刚才的实现不支持，无论外部怎么调用 `boundFn`，内部始终使用：
+
+```js
+Reflect.apply(target, boundThis, args);
+```
+
+`Reflect.apply` 永远是普通函数调用，不会执行构造调用。
+
+因此：
+
+```js
+new boundFn();
+```
+
+并不会正确地模拟原生 `bind` 的构造行为。
+
+在此基础上，我们可以判断是否当前调用是new的构造调用，并使用`Reflect.construct`：
+
+```ts
+Function.prototype.mybind =
+  function (this: Function, thisArg: any, ...argArray: any[]) {
+    const target = this
+      const boundFn = function (this: any, ...boundArgs : any[]) {
+        const args = [...boundArgs, ...argArray]
+        if (new.target) {
+          return Reflect.construct(target, args, new.target === boundFn
+            ? target
+            : new.target)
+        }
+        return Reflect.apply(target, thisArg, args)
+      }
+    return boundFn
+}
+```
+
+最后那个三元运算符用于判断 **当绑定函数被** `new` **调用时，应该由谁决定新对象的原型？**
+
+`Reflect.construct` 的第三个参数是 `newTarget`，它决定构造过程中使用哪个构造函数的 `prototype` 来确定新对象的原型，同时也会影响目标函数内部的 `new.target`。
+
+```ts
+function Person(this: any, name: string) {
+  this.name = name;
+}
+
+const BoundPerson = Person.bind(null, "Alice");
+
+const person = new BoundPerson();
+```
+
+进入 `boundFn` 时：
+
+```ts
+new.target === boundFn;
+```
+
+这是因为我们直接通过 `new BoundPerson()` 调用它。那么三元运算符：
+
+```ts
+new.target === boundFn ? target : new.target
+```
+
+就会选择：
+
+```ts
+target
+```
+
+也就是原函数 `Person`。最终相当于：
+
+```ts
+Reflect.construct(Person, ["Alice"], Person);
+```
+
+为什么这里选择 `Person`？
+
+因为我们希望：
+
+```ts
+Object.getPrototypeOf(person) === Person.prototype;
+```
+
+也就是新对象具有原函数的原型关系。第二种就是通过继承的构造函数调用boundFn，看这个例子：
+
+```ts
+function Person(this: any, name: string) {
+  this.name = name;
+}
+
+const BoundPerson = Person.bind(null, "Alice");
+
+class Student extends BoundPerson {}
+
+const student = new Student();
+```
+
+执行：
+
+```ts
+new Student();
+```
+
+进入 `boundFn` 时：
+
+```ts
+new.target === Student;
+```
+
+注意，这里并不是 `boundFn`！因此三元运算符选择：
+
+```ts
+new.target
+```
+
+也就是：
+
+```ts
+Student
+```
+
+最终相当于：
+
+```ts
+Reflect.construct(Person, ["Alice"], Student);
+```
+
+这样创建出来的对象就能保持正确的继承关系，因为实际发起构造调用的是派生类 `Student`。
+
+
+这个语法看起来很奇怪，new.target这样的是js提供的一个特殊元属性，用于获取当前函数调用对应的构造目标，它最常见的用法就是判断函数是否是通过new或者其他构造调用机制来执行的。
+
+```ts
+function Person(name: string) {
+  console.log(new.target);
+  console.log(this);
+
+  this.name = name;
+}
+
+Person("Alice");      // 普通调用
+new Person("Alice");  // 构造调用
+```
+
+在普通调用里
+
+```ts
+new.target === undefined
+```
+
+没有构造调用。
+
+new调用中
+
+```ts
+new.target === Person
+```
+
+```ts
+function Person(this: any, name: string) {
+  this.name = name;
+}
+
+const person = { name: "Alice" };
+
+const BoundPerson = Person.bind(person, "Bob");
+```
+
+到这里，`bind` 已经创建了一个新函数，现在有两种调用方式。
+
+**普通调用：**
+
+```ts
+BoundPerson();
+
+console.log(person.name); // Bob
+```
+
+此时应该使用预先绑定的 `person` 作为 `this`。**构造调用：**
+
+```ts
+const instance = new BoundPerson();
+
+console.log(instance.name); // Bob
+console.log(instance === person); // false
+console.log(instance instanceof Person); // true
+```
+
+这里就发生了变化：
+
+- 不再使用绑定的 `person` 作为 `this`。
+- 创建一个新的实例对象。
+- 仍然使用预置参数 `"Bob"`。
+
+因此，`bind` 必须区分这两种调用。
 
 ### new的实现
 
-现 `new` 是理解 JS 原型链和构造函数机制的经典练习，一个new分为经典的四步，首先是创建一个新对象obj，然后把obj的原型指向Foo.prototype (obj.__proto__ === Foo.prototype)，紧接以obj为this，执行Foo，传入参数，判断Foo的返回值，如果返回值是对象或者函数，那么就用这个返回值，如果不是，就返回原始值/无返回值，用之前创建的obj。
+上面吗的内容吃透了之后，那么new的实现就十分简单了，new的过程也可以轻松理解了。
 
+一个new的过程可以拆分为：
+
+创建一个对象、执行构造函数并将新对象作为this，处理构造函数的返回值，如果构造函数显式返回一个对象，那么 `new` 返回这个对象；否则返回刚才创建的 `obj`。
 
 ```ts
-export function mynew(Constructor: Function, ...args: any[]) {
-    const obj = Object.create(Constructor.prototype)
-    const result = Constructor.apply(obj, args) // constructor.
-    if (result !== null && (typeof result === 'object' || typeof result === 'function')) return result
-    return obj
+function mynew<T>(ctor: new (...args: any[]) => T, ...args: any[]) {
+    
 }
 ```
 
-前面我们已知，Function是一个特殊的东西，它自己是自己的构造函数，Function.__proto__ === Function.prototype，而Function.prototype.__proto__ === Object.prototype。一般对象的 `__proto__` 指向"创建它的构造函数的 `prototype`"，我们都知道prototype一般是obj，但是Function.prototype 类型是function，这是唯一的例外。
+belike。。。。
 
- `Function.prototype.__proto__` 指向 `Object.prototype`也只是刚好说明了函数也是对象，所以原型链指向最终的Object.prototype。**默认情况下，用 `function` 声明的函数，它的 `constructor` 都是 `Function`，它的 `[[Prototype]]`（即 `__proto__`）都指向 `Function.prototype`。**
+这个类型声明是真的有点神奇我认为。构造器可以声明 new ()，这个是ts的类型系统和js运行时之间的边界：
 
+**一个值在 TypeScript 中被声明为构造函数类型，并不意味着它在运行时就能被** `new`**。** 真正决定能不能 `new` 的，是这个值在 JavaScript 运行时是否具有构造能力。
 
-
-### promise
-
-ECMA-262标准在Promise instance一节中，明确规定了Promise实例必须包含的核心内部槽，其中包括PromiseState： 一个字符串值，取值明确限定为pending，fulfilled、rejected三种状态，这个正式状态机的状态集合。然后是PromiseResult，用于存储promise完成的值，仅当PromiseState不为pending的时候才有意义。然后是一个PromiseFulfillReactions列表，存储当promise从pending转移到fulfilled的时候需要处理的记录，也就是注册的then回调。**`PromiseRejectReactions`** 是一个列表，用于存储当Promise从pending转移到reject的时候需要处理的记录。
-
-标准的抽象操作定义了状态如果迁移，fulfillPromise可以讲一个状态为pending的promise转变为fulfilled，并设置PromiseResult，同时触发PromiseFulfillReactions中的任务。RejectPromise讲一个状态为pending的Promise转变为rejected。
-
-这些定义构成了一个严格的单向状态机：`pending` → `fulfilled` 或 `pending` → `rejected`，且状态一旦改变便不可逆。
-
-机制是十分简单的，只是说签名稍微复杂一点，特别是then方法等的签名，这里我先写出来：
+我们先看一个例子：
 
 ```ts
-    then<TResult1 = T, TResult2 = never>(
-        onFulfilled?: ((value: T) => TResult1 | CustomPromise<TResult1>) | null,
-        onRejected?: ((reason: any) => TResult2 | CustomPromise<TResult2>) | null
-    ): CustomPromise<TResult1 | TResult2>;
-```
-
-可以看到，then方法是接受一个回调函数，可以在回调函数里注册onFulfilled和onRejected，然后返回的是我们自己的Promise类型，拆开 `onFulfilled` 的类型扩展：
-
-```ts
-((value: T) => TResult1 | CustomPromise<TResult1>) | null | undefined
-```
-
-可能是一个函数，可能是null和undefined，类型上onFulfilled只可能是这些，但是T和Promise不在这个类型里面，它们出现在这个函数的**参数**和**返回值**里，不是 `onFulfilled` 本身。
-
-这里需要复习常见类型在布尔运算里的真值表：
-
-|类型|`if (x)` 为真分支|`if (x)` 为假分支|
-|---|---|---|
-|`unknown`|不变，仍是 `unknown`|不变，仍是 `unknown`|
-|`never`|**不进入**（分支不可达）|**不进入**（分支不可达）|
-|`null`|排除了|只剩 `null`|
-|`undefined`|排除了|只剩 `undefined`|
-|`null \| undefined`|排除了|剩 `null \| undefined`|
-
-
-```ts
-type PromiseState = 'pending' | 'fulfilled' | 'rejected';
-
-interface CustomPromise<T> {
-    state: PromiseState;
-    result: T | undefined;
-    PromiseFulfillReactions: ((value: any) => void)[];
-    PromiseRejectReactions: ((reason: any) => void)[];
-
-    resolve(value: T): void;
-    reject(reason?: any): void;
-
-    then<TResult1 = T, TResult2 = never>(
-        onFulfilled?: ((value: T) => TResult1 | CustomPromise<TResult1>) | null,
-        onRejected?: ((reason: any) => TResult2 | CustomPromise<TResult2>) | null
-    ): CustomPromise<TResult1 | TResult2>;
-
-    catch<TResult = never>(
-        onRejected?: ((reason: any) => TResult | CustomPromise<TResult>) | null
-    ): CustomPromise<T | TResult>;
+class Person {
+  constructor(public name: string) {}
 }
 
+type Constructor = new (...args: any[]) => any;
 
-
-class MyPromise<T> implements CustomPromise<T> {
-    state: PromiseState = 'pending';
-    result: T | undefined = undefined;
-    PromiseFulfillReactions: ((value: any) => void)[] = [];
-    PromiseRejectReactions: ((reason: any) => void)[] = [];
-
-    constructor(
-        executor?: (
-            resolve: (value: T) => void,
-            reject: (reason?: any) => void
-        ) => void
-    ) {
-        if (typeof executor === 'function') {
-            try {
-                executor(
-                    (value) => this.resolve(value),
-                    (reason) => this.reject(reason)
-                );
-            } catch (e) {
-                this.reject(e);
-            }
-        }
-    }
-
-    resolve(value: T): void {
-        if (this.state !== 'pending') return;
-        if (value instanceof MyPromise) {
-            value.then(
-                (v) => this.resolve(v as T),
-                (r) => this.reject(r)
-            );
-            return;
-        }
-
-        this.state = 'fulfilled';
-        this.result = value;
-
-        const reactions = this.PromiseFulfillReactions;
-        this.PromiseFulfillReactions = [];
-        this.PromiseRejectReactions = [];
-        for (const reaction of reactions) {
-            queueMicrotask(() => reaction(value));
-        }
-    }
-
-    reject(reason?: any): void {
-        if (this.state !== 'pending') return;
-
-        this.state = 'rejected';
-        this.result = reason;
-
-        const reactions = this.PromiseRejectReactions;
-        this.PromiseFulfillReactions = [];
-        this.PromiseRejectReactions = [];
-        for (const reaction of reactions) {
-            queueMicrotask(() => reaction(reason));
-        }
-    }
-
-    then<TResult1 = T, TResult2 = never>(
-        onFulfilled?: ((value: T) => TResult1 | CustomPromise<TResult1>) | null,
-        onRejected?: ((reason: any) => TResult2 | CustomPromise<TResult2>) | null
-    ): CustomPromise<TResult1 | TResult2> {
-        return new MyPromise<TResult1 | TResult2>((resolve, reject) => {
-            const handlerFulfilled = (value: T) => {
-                if (typeof onFulfilled !== 'function') {
-                    resolve(value as unknown as TResult1);
-                    return;
-                }
-                try {
-                    const r = onFulfilled(value);
-                    if (r instanceof MyPromise) {
-                        r.then(
-                            (v) => resolve(v as TResult1),
-                            (e) => reject(e)
-                        );
-                    } else {
-                        resolve(r as TResult1);
-                    }
-                } catch (e) {
-                    reject(e);
-                }
-            };
-
-            const handlerRejected = (reason: any) => {
-                if (typeof onRejected !== 'function') {
-                    reject(reason);
-                    return;
-                }
-                try {
-                    const r = onRejected(reason);
-                    if (r instanceof MyPromise) {
-                        r.then(
-                            (v) => resolve(v as TResult1),
-                            (e) => reject(e)
-                        );
-                    } else {
-                        resolve(r as unknown as TResult1);
-                    }
-                } catch (e) {
-                    reject(e);
-                }
-            };
-
-            if (this.state === 'pending') {
-                this.PromiseFulfillReactions.push(handlerFulfilled);
-                this.PromiseRejectReactions.push(handlerRejected);
-            } else if (this.state === 'fulfilled') {
-                queueMicrotask(() => handlerFulfilled(this.result as T));
-            } else {
-                queueMicrotask(() => handlerRejected(this.result));
-            }
-        });
-    }
-
-    catch<TResult = never>(
-        onRejected?: ((reason: any) => TResult | CustomPromise<TResult>) | null
-    ): CustomPromise<T | TResult> {
-        return this.then(null, onRejected);
-    }
-
-    static resolve<T>(value: T): MyPromise<T> {
-        return new MyPromise<T>((resolve) => resolve(value));
-    }
-
-    static reject<T = never>(reason?: any): MyPromise<T> {
-        return new MyPromise<T>((_, reject) => reject(reason));
-    }
+function createInstance(ctor: Constructor) {
+  return new ctor("Alice");
 }
 
-MyPromise.resolve(10).then(
-    (v) => console.log('fulfilled', v),   // fulfilled 10
-    (r) => console.log('rejected', r)
-);
+createInstance(Person);
 ```
 
-await就是专门为Promise设计的，我们一般喜欢await x 这样来使用，如果x不是thenable，就会直接返回x，如果x是thenable，就会等它敲定，比如fulfilled返回成功值，rejected跑出拒绝原因。因此await不要求x是Promise实例，只要有then方法就行，说白了，就是认定鸭子类型。
-
-### 原型链
-
-原型链的最初设计目的是为了用最少的机制来解决几个问题，Brendan Eich 1995年设计js的时候，是让对象能够借用另一个对象的方法和属性，而不需要每个对象都复制一份。原型链的本质就是委托，当你访问b.greet的时候b自己没有，就会委托给它的原型a去找，这是一种运行时动态查找，而不是编译器的类继承。
-
-Brendan Eich收Self语言影响，核心思想是不需要类，对象可以直接从对象继承。这个就和传统OOP倾向的语言比如Java/C++不一样了。Self/JS的原型模型那就是： 对象 -> 对象 -> 对象。继承关系在对象之间定义，没有类中间层，每个对象都可以有自己的原型，可以动态修改。
-
-所以，完全可以得出一个结论： js选择原型，是因为更加简单，更加灵活，更加适合脚本语言。这样就可以解决好几个问题：
-
-1是内存效率问题，通过千万个实例可以共享一个函数，而不是每个都复制一份。2是动态性，原型链本来就是运行时查找，改了原型，所有实例都会立即收到影响，这个是类继承做不到的。
-
-es5之前，js是没有class语法的，定义类的方式就是构造函数+原型。es6之后引入class作为了关键字和语法糖。但是到现在都没有interface关键字，因为js是动态语言，运行时才检查类型，不需要接口作为编译器约束。
-
-**每个函数**都有一个 `prototype` 属性，指向一个对象，`prototype` 是**函数才有的属性**，它的作用是：**当这个函数被用作构造函数（`new Foo()`）时，新对象的原型会指向它。** __proto__就是每个对象内部的一个槽位，叫做[[Prototype]]，这个指向它的原型对象，访问方式是通过__proto__，或者Object.getPrototypeOf方法。 __proto__是对象才有的属性，指向继承。
-
-默认情况下，`Foo.prototype.constructor === Foo`：
+这里的关键是：
 
 ```ts
-function Foo() {}
-Foo.prototype.constructor === Foo   // true
-```
-`constructor` 让实例能反向找到"创建我的构造函数"。
-
-还记得我们之前提到过的类型检测方法吗：
-
-```ts
-Object.prototype.toString.call(new Map())      // "[object Map]"
-Object.prototype.toString.call(new Set())      // "[object Set]"
-Object.prototype.toString.call([])             // "[object Array]"
-Object.prototype.toString.call(new Date())     // "[object Date]"
-Object.prototype.toString.call({})             // "[object Object]"
-Object.prototype.toString.call(null)           // "[object Null]"
-Object.prototype.toString.call(undefined)      // "[object Undefined]"
+type Constructor = new (...args: any[]) => any;
 ```
 
-这里可以发现Object本身就是函数，所以他有prototype，这个也很有趣，Object既是函数，是一个构造函数，我们可以断定的是Object.prototype是所有普通对象的原型链顶端：
+它不是普通的函数类型，而是 **构造签名**。 普通的调用签名和构造前面是不一样的！
+
+TypeScript 用两种不同的签名描述函数对象的调用能力：
 
 ```ts
-const obj = {};
-obj.__proto__ === Object.prototype   // true
+// 普通调用签名
+type Callable = (...args: any[]) => any;
 
-Object.getPrototypeOf(obj) === Object.prototype   // true
-
-`Object.prototype` 上挂着所有对象共享的方法：
-
-Object.prototype.toString
-Object.prototype.hasOwnProperty
-Object.prototype.valueOf
-Object.prototype.isPrototypeOf
-Object.prototype.propertyIsEnumerable
-Object.prototype.toLocaleString
-
-Object.prototype.constructor === Object // true , constructor也是指向Object自己
+// 构造签名
+type Constructor = new (...args: any[]) => any;
 ```
 
-instanceof 的原理是： obj instanceof Foo 检查 Foo.prototype 是否在obj的原型链上，你甚至也可以手动去实现：
+具体实现：
 
-```ts
-function myInstanceof(obj, Constructor) {
-    let proto = Object.getPrototypeOf(obj);
-    while (proto !== null) {
-        if (proto === Constructor.prototype) return true;
-        proto = Object.getPrototypeOf(proto);
-    }
-    return false;
+```js
+function mynew<T>(ctor: new (...args: any[]) => T, ...args: any[]) {
+  const obj = Object.create(ctor.prototype)
+  const target = Reflect.apply(ctor, obj, args)
+  return target !== null && (typeof target === 'object' || typeof target === 'function')
+    ? target
+    : obj
 }
 ```
 
-所以函数是一种特殊的对象，之所以能被调用是因为有 `[[Call]]`，同时具备对象的一切能力，能挂载属性，有原型，能作为参数传递，函数既可以被当作普通函数，也可以被当成构造函数。
+这个调用的是`[[Call]]`，而不是 `[[Construct]]`，在处理class的情况下，会出现错误，因为 `class` 构造器不允许通过普通函数调用的方式执行。
 
-**两个 `constructor`，别混：**
-
-|表达式|结果|含义|
-|---|---|---|
-|`Foo.constructor`|`Function`|`Foo` 这个函数**对象**由谁创建|
-|`Foo.prototype.constructor`|`Foo`|`Foo` 的**实例**由谁创建|
-new Foo()执行的就是Foo这个函数，而不是Foo.constructor。
+不过，如果我们直接使用 `Reflect.construct`，实际上就把 `new` 的核心构造工作交给引擎了，而不是自己模拟。
 
 ### 数组可以调用的方法
 
@@ -984,7 +1048,7 @@ interface ArrayConstructor {
 declare var Array: ArrayConstructor;
 ```
 
-可以看到push是定义在`Array<T>`上的，对应Array.prototype上，所有数组实例共享。[]或者new Array()都可以得到Array实例。[]是语法糖，或者严格来说是数组字面量，由规范里的ArrayLiteral生产式定义。两者创建的对象原型链完全一样。
+可以看到push是定义在`Array<T>`上的，对应Array.prototype上，所有数组实例共享。[]或者new Array()都可以得到Array实例。`[]`是语法糖，或者严格来说是数组字面量，由规范里的ArrayLiteral生产式定义。两者创建的对象原型链完全一样。
 
 ### 生成器与迭代器
 
@@ -1080,167 +1144,441 @@ const stream = new ReadableStream({
 
 #### 流式数据格式解析
 
-NDJSON，每行有一个json:
+js里常见的流式处理的api有`ReadableStream`、`WritableStream`、`TransformStream` 这些。但是在学习的时候不能是直接去背诵这些，应该把它看做一个从底层数据表示、数据传输机制、到高层抽象接口逐步构建起来的系统。
+
+流式操作的学习应该从流式API的设计哲学入手，为什么会出现Stream这个概念，为什么需要背压、管道、锁、取消和错误传播。
+
+学习了这些之后，我们就去了解如何把底层的数据给包装成统一的流式接口，再然后是异步数据的传输和控制机制。
+
+二进制的数据结构ArrayBuffer、SharedArrayBuffer、TypedArray、Uint8Array、DataView、字节序。
+
+在学习Stream之前，必须了解几个数据结构之间的关系，js里 ArrayBuffer 能够给我提供一块原始的二进制内存，SharedArrayBuffer提供可以被多个执行上下文共享的内存。TypedArray以特定数值类型访问内存；Uint8Array以无符号8位整数访问内存，也就是逐字节访问；DataView灵活按照不同的类型、字节序读取和写入到内存；blob表示不可变的原始二进制数据；TextEncoder / TextDecoder 能够在字符串与UTF-8字节之间转换。
+
+ArrayBuffer是内存，TypedArray是观察和操作内存的视图工具。
 
 ```ts
-async function* parseNDJSON(stream) {
-    const reader = stream
-        .pipeThrough(new TextDecoderStream())
-        .getReader();
-    let buffer = '';
+const buffer = new ArrayBuffer(8);
 
-    while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += value;
-        const lines = buffer.split('\n');
-        buffer = lines.pop();
-        for (const line of lines) {
-            if (line.trim()) yield JSON.parse(line);
-        }
-    }
-}
+const bytes = new Uint8Array(buffer);
+const ints = new Uint16Array(buffer);
+const floats = new Float32Array(buffer);
 
-const response = await fetch('/logs.ndjson');
-for await (const obj of parseNDJSON(response.body)) {
-    console.log(obj);
-}
+bytes[0] = 255;
+bytes[1] = 1;
+
+console.log(bytes);
+console.log(ints);
+console.log(floats);
 ```
 
-SSE数据处理，sse服务器可以发送默认消息和自定义事件，消息没有event字段，浏览器默认按照message事件处理，客户端用`es.onmessage` 或 `es.addEventListener('message', ...)` 接收。自定义事件有event字段，指定事件类型，- 客户端用 `es.addEventListener('eventName', ...)` 接收。
+这三个TypedArray并不是三块独立的内存，都可以指向buffer，这个ArrayBuffer。它们只是用不同的数据类型解释同一组字节。
+
+MDN对这种设计称为Buffer和View的分离，这样可以灵活操作底层的内存，也可以避免为每种数据类型设计完全独立的存储机制。
+https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide/Typed_arrays?utm_source=chatgpt.com
+
+![](https://pub-dd8e151a60af44cfbe36beaaf0ad54e8.r2.dev/2026/12/1798443749334-hsb1h4ni.webp)
+
+我们要理解Uint8Array的重要性，看一组简单数据：
 
 ```ts
-async function* parseSSE(stream) {
-    const reader = stream
-        .pipeThrough(new TextDecoderStream())
-        .getReader();
-    let buffer = '';
+const buffer = new ArrayBuffer(4);
+const bytes = new Uint8Array(buffer);
 
-    while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += value;
-        const events = buffer.split('\n\n');
-        buffer = events.pop();
-        for (const event of events) {
-            const data = event
-                .split('\n')
-                .filter(l => l.startsWith('data:'))
-                .map(l => l.slice(5).trim())
-                .join('\n');
-            yield data;
-        }
-    }
-}
+bytes[0] = 72;
+bytes[1] = 101;
+bytes[2] = 108;
+bytes[3] = 108;
 ```
 
-CSV流式解析，CSV的结构如下：
+内存中可以理解为：
 
-```csv
-name,age,city
-Alice,30,Beijing
-Bob,25,Shanghai
-Charlie,35,Guangzhou
-...
+![](https://pub-dd8e151a60af44cfbe36beaaf0ad54e8.r2.dev/2026/12/1798443841986-b1qdd5y6.webp)
+
+在流式操作里，我们经常使用Uint8Array，因为网络传输、文件读取、二进制协议等场景，本质上都是涉及字节序列。
+
+例如HTTP的响应体可以逐个块地提供字节数据，JavaScript可以在完整文件下载之前开始处理这些数据。
+
+https://developer.mozilla.org/zh-CN/docs/Web/API/Streams_API
+
+>Stream API 允许 JavaScript 以编程方式访问从网络接收的数据流，并且允许开发人员根据需要处理它们。
+
+![](https://pub-dd8e151a60af44cfbe36beaaf0ad54e8.r2.dev/2026/12/1798444187445-8kqns0wn.webp)
+
+还有更多的优点——你可以检测流何时开始或结束，将流链接在一起，根据需要处理错误和取消流，并对流的读取速度做出反应。
+
+假设我们通过js去下载一个100MB的文件：
+
+```js
+const response = await fetch("/large-file.bin");
+
+const buffer = await response.arrayBuffer();
 ```
 
-每条记录以\n或者\r\n结束，列分隔用,分隔，不像json有嵌套结构，不需要等整个文档解析完。无全局头，第一行是列名，之后每行独立。因此我们需要从ReadableStream或者文件读取一块数据，用TextDecorder按UTF-8解码，按照\n切分，最后一行可能不完整，留在缓冲区。把每行按 `,` 切分成字段，每行独立处理，不需要等下一行。
+这段代码就可以发起HTTP的请求，等待响应数据读取完成，然后将响应体作为一个完整的ArrayBuffer返回，将完整的缓冲区交给后续代码处理。
+
+但是这里存在问题，如果文件还没有下载完成，能不能先处理好已经下载的部分，例如：
+
+- 下载了前 1 MB，就先解析这部分数据。
+    
+- 下载了接下来的 1 MB，继续解析。
+    
+- 不需要等待剩余的 98 MB。
+
+这就是流式处理希望解决的问题。现在我们可以正式认识三个最重要的 API。
+
+![](https://pub-dd8e151a60af44cfbe36beaaf0ad54e8.r2.dev/2026/12/1798444389840-irinvlek.webp)
+
+第一个接口用于读取数据，典型的操作是getReader；第二个是转换数据，典型的是transform；第三个是写入数据，典型的是getWriter。
+
+这不是说所有流都必须经过三个阶段。你可以单独读取，也可以直接写入，或者将它们连接成一条管道。
+
+MDN 的 [Streams API 总览](https://developer.mozilla.org/zh-CN/docs/Web/API/Streams_API?utm_source=chatgpt.com) 对这三类接口有完整介绍。
+
+现在我们来找用于测试的网站，Hetzner Test Files 就比较不错，不同地区都有测试服务器。这样我们可以稳定地观察 `Uint8Array` Chunk、读取进度和背压。
+
+![](https://pub-dd8e151a60af44cfbe36beaaf0ad54e8.r2.dev/2026/12/1798444545861-x2he4wee.webp)
+
+我们写个下载10MB的程序：
 
 ```ts
-async function* parseCSV(stream) {
-    const reader = stream
-        .pipeThrough(new TextDecoderStream())
-        .getReader();
-    let buffer = '';
-    let headers = null;
-
-    while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += value;
-        const lines = buffer.split('\n');
-        buffer = lines.pop();
-
-        for (const line of lines) {
-            const cells = line.split(',');
-            if (!headers) {
-                headers = cells;
-            } else {
-                yield Object.fromEntries(
-                    headers.map((h, i) => [h, cells[i]])
-                );
-            }
-        }
-    }
-}
-
-// 使用
-const response = await fetch('/data.csv');
-for await (const row of parseCSV(response.body)) {
-    console.log(row);  // { name: 'Alice', age: '30', city: 'Beijing' }
-}
-```
-
-
-
-SSR流式HTML渲染，如果这个放在web worker之后就需要使用postMessage把HTML片段传回主线程，由主线程来插入DOM，这是因为Worker不能操作DOM，因为DOM不是线程安全的，多线程操作DOM会导致状态不一致，worker是独立环境，也没有DOM api
-
-这个有点像之前微软设计STA模型的时候同样的根本性考虑，为了保护一个非线程安全的共享资源，比如限制它只能被特定的线程访问。DOM和COM组件都不是线程安全的。
-
-它们的解决方案也很相似，两者都采用了代理proxy+消息传递的模式来安全地转发调用，COM STA中，来自其他线程的调用视图访问STA对象时候，COM运行时不会直接调用，而是通过一个代理将调用编组成一条窗口消息，投递到对象所属STA线程的消息队列里，对象线程通过GetMessage/DispatchMessage取出消息并处理这个消息。
-
-Worker也一样，他必须通过postMessage将数据序列化后发送给主线程，主线程收到了消息之后再自己的执行环境下执行真正的DOM操作。
-
-```ts
-const response = await fetch('/page');
-
-const stream = response.body
-    .pipeThrough(new TextDecoderStream())
-    .pipeThrough(new TransformStream({
-        transform(chunk, controller) {
-            // 在 HTML 到达时逐块插入 DOM
-            document.getElementById('app').insertAdjacentHTML('beforeend', chunk);
-            controller.enqueue(chunk);
-        }
-    }));
-
-await new Response(stream).text();
-```
-
-流式Markdown:
-
-```ts
-const response = await fetch('/article.md');
-const stream = response.body
-    .pipeThrough(new TextDecoderStream())
-    .pipeThrough(new TransformStream({
-        transform(chunk, controller) {
-            const html = markdownToHTML(chunk);
-            document.getElementById('content').insertAdjacentHTML('beforeend', html);
-            controller.enqueue(chunk);
-        }
-    }));
-```
-
- AI 流式输出
- 
-```ts
-const response = await fetch('/api/chat', {
-    method: 'POST',
-    body: JSON.stringify({ prompt: 'Hello' })
-});
-
-const reader = response.body
-    .pipeThrough(new TextDecoderStream())
-    .getReader();
-
-while (true) {
-    const { done, value } = await reader.read();
+async function streamDownload(url: string) {
+  const response = await fetch(url);
+  if (!response.ok) {
+    throw new Error(`HTTP Error: ${response.status}`)
+  }
+  const reader = response.body!.getReader()
+  let totallBytes = 0
+  let chunkCount = 0
+  while (true) {
+    const { value, done } = await reader.read()
     if (done) break;
-    // 逐字输出
-    document.getElementById('output').textContent += value;
+    totallBytes += value.byteLength
+    chunkCount++
+    console.log({
+      chunkCount,
+      chunkSize: value.byteLength,
+      totallBytes,
+      type: value.constructor.name
+    })
+  }
+
+  console.log('Download completed:', { totallBytes, chunkCount})
+}
+
+streamDownload("https://cdn.truefilesize.com/test/test-10mb.bin?utm_source=chatgpt.com");
+
+...
+
+  totallBytes: 10422693,
+  type: 'Uint8Array'
+}
+{
+  chunkCount: 710,
+  chunkSize: 16384,
+  totallBytes: 10439077,
+  type: 'Uint8Array'
+}
+{
+  chunkCount: 711,
+  chunkSize: 16384,
+  totallBytes: 10455461,
+  type: 'Uint8Array'
+  totallBytes: 10471845,
+  type: 'Uint8Array'
+}
+{
+  chunkCount: 713,
+  chunkSize: 13915,
+  totallBytes: 10485760,
+  type: 'Uint8Array'
+}
+
+```
+
+```
+fetch(url)
+   │
+   ▼
+Response
+   │
+   └── body
+         │
+         ▼
+   ReadableStream<Uint8Array>
+         │
+         │ getReader()
+         ▼
+   ReadableStreamDefaultReader
+         │
+         │ read()
+         ▼
+   Promise<ReadableStreamReadResult<Uint8Array>>
+         │
+         ▼
+   { value, done }
+```
+
+getReader创建了读取器，来消费原有的可读流，`ReadableStream` 是数据流本身，`ReadableStreamDefaultReader` 是消费者与这个流交互的接口。
+
+在我们node.js的fetch实现中，我们可以看到：
+
+```ts
+ReadableStream<Uint8Array<ArrayBuffer>>
+```
+
+每个数据块都是基于ArrayBuffer的Uint8Array视图。所以：
+
+```ts
+const response = await fetch(url);
+
+const body = response.body;
+```
+
+`body` 并不是完整的 10 MB 文件，而是一个能够持续提供字节块的异步数据源接口。
+
+>注意，TypeScript 类型只是静态描述；运行时真正决定读取行为的是 Web Streams API 的实现。
+
+不错，那么配合fs，我们就可以实现文件下载了，我们可以获取到了一块数据之后使用fs创建并在结尾处写入。
+
+
+```ts
+import { createWriteStream } from 'node:fs'
+import { once } from "node:events";
+
+async function streamDownload(url: string, outputPath: string) {
+  const response = await fetch(url);
+  if (!response.ok) {
+    throw new Error(`HTTP Error: ${response.status}`)
+  }
+
+  if (!response.body) {
+    throw new Error("Response body is empty");
+  }
+
+  const reader = response.body!.getReader()
+  const writer = createWriteStream(outputPath)
+  let writerError: Error | undefined;
+  let totallBytes = 0
+  let chunkCount = 0
+  while (true) {
+    const { value, done } = await reader.read()
+    if (done) break;
+    if (writerError) throw writerError
+    const canContinue = writer.write(value)
+    totallBytes += value.byteLength
+    chunkCount++
+    console.log({
+      chunkCount,
+      chunkSize: value.byteLength,
+      totallBytes,
+      type: value.constructor.name
+    })
+    if (!canContinue) await once(writer, 'drain')
+  }
+  const finishPromise = once(writer, 'finish')
+  writer.end()
+  await finishPromise
+  console.log('Download completed:', { totallBytes, chunkCount})
+}
+
+streamDownload("https://cdn.truefilesize.com/test/test-10mb.bin?utm_source=chatgpt.com", '1.bin');
+```
+
+我们用once监听事件。
+
+```ts
+await once(writer, 'drain');
+```
+
+注册一个drain事件的监听器，当前异步函数暂停在了await，当drain事件发生的时候promise就完成了，异步函数就会继续执行。
+
+这让传统的事件驱动模型可以自然地与 `async/await` 配合。
+
+drain是缓冲区恢复可写，
+
+```ts
+const canContinue = writer.write(value);
+
+if (!canContinue) {
+  await once(writer, 'drain');
 }
 ```
+
+write的返回值并不代表数据是否写入成功，而是表示当前是否可以继续向writable写入数据，true是缓冲区尚未达到背压阈值，可以继续写入；false是缓冲区到了超过高水位，应该暂停写入。
+
+当底层逐渐处理掉缓冲区中的数据，缓冲区恢复到可以继续写入的状态时，就会触发 `drain`
+
+finish表示所有写入任务都完成了：
+
+```ts
+const finishPromise = once(writer, 'finish');
+
+writer.end();
+
+await finishPromise;
+```
+
+writable的写入生命周期就正常结束了。
+
+这样断点续传的实现也就可以轻松来实现了。要考虑服务器是否是支持断点续传功能的，应该看看在断点处请求的时候：
+
+```http
+GET /test-10mb.bin HTTP/1.1
+Range: bytes=5242880-
+```
+
+看服务器支不支持Range，如果支持的话，就会返回：
+
+```http
+HTTP/1.1 206 Partial Content
+Content-Range: bytes 5242880-10485759/10485760
+```
+`206` 表示服务器返回的是部分内容，而不是完整文件。
+
+
+```ts
+import { createWriteStream } from "node:fs";
+import { once } from "node:events";
+
+async function streamDownload(
+  url: string,
+  outputPath: string
+) {
+  const pauseAt = 5 * 1024 * 1024; // 5 MiB
+  let totalBytes = 0;
+  let chunkCount = 0;
+  let interrupted = false;
+
+  // 第一次创建文件，后续追加写入
+  const writer = createWriteStream(outputPath, {
+    flags: "w"
+  });
+
+  let writerError: Error | undefined;
+
+  writer.on("error", (error) => {
+    writerError = error;
+  });
+
+  try {
+    while (true) {
+      // 第二次请求携带 Range
+      const headers: Record<string, string> = {};
+
+      if (interrupted) {
+        headers.Range = `bytes=${totalBytes}-`;
+      }
+
+      const response = await fetch(url, { headers });
+
+      if (!response.ok) {
+        throw new Error(`HTTP Error: ${response.status}`);
+      }
+
+      // 验证服务器是否支持断点续传
+      if (interrupted) {
+        if (response.status !== 206) {
+          throw new Error("Server does not support HTTP Range");
+        }
+
+        const contentRange =
+          response.headers.get("content-range");
+
+        if (!contentRange?.startsWith(`bytes ${totalBytes}-`)) {
+          throw new Error("Invalid Content-Range");
+        }
+
+        console.log("Resume download:", contentRange);
+      } else if (response.status !== 200) {
+        throw new Error("Unexpected initial response status");
+      }
+
+      if (!response.body) {
+        throw new Error("Response body is empty");
+      }
+
+      const reader = response.body.getReader();
+      let reachedEOF = false;
+
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+
+          if (done) {
+            reachedEOF = true;
+            break;
+          }
+
+          if (writerError) throw writerError;
+
+          let chunk = value;
+
+          // 第一次下载达到 5 MiB 时精确截断
+          if (!interrupted && totalBytes + chunk.byteLength >= pauseAt) {
+            const remaining = pauseAt - totalBytes;
+            chunk = chunk.subarray(0, remaining);
+          }
+
+          const canContinue = writer.write(chunk);
+
+          totalBytes += chunk.byteLength;
+          chunkCount++;
+
+          console.log({
+            chunkCount,
+            chunkSize: chunk.byteLength,
+            totalBytes
+          });
+
+          if (!canContinue) {
+            await once(writer, "drain");
+          }
+
+          // 达到断点，取消当前读取
+          if (!interrupted && totalBytes >= pauseAt) {
+            console.log("Reached 5 MiB, interrupting...");
+            interrupted = true;
+
+            await reader.cancel();
+            break;
+          }
+        }
+      } finally {
+        reader.releaseLock();
+      }
+
+      if (reachedEOF) {
+        break;
+      }
+
+      // 第一次中断后，回到外层 while，
+      // 使用 Range 请求继续下载
+    }
+
+    const finishPromise = once(writer, "finish");
+    writer.end();
+    await finishPromise;
+
+    console.log("Download completed:", {
+      totalBytes,
+      chunkCount
+    });
+
+  } catch (error) {
+    writer.destroy();
+    throw error;
+  }
+}
+
+streamDownload(
+  "https://cdn.truefilesize.com/test/test-10mb.bin",
+  "./resume.bin"
+).catch(console.error);
+
+```
+
+到这里，流式操作的网络处理就完结了！
+
 
 #### 音视频处理
 

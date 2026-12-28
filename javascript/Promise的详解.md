@@ -891,3 +891,343 @@ recover（仅在前面出现拒绝时进入）
 
 每一个 `then()` 都会产生一个新的 Promise，形成一条异步计算链，这也是为什么 `PromiseLike<T>` 的 `then()` 返回值仍然是 `PromiseLike<...>`：它必须能够继续参与下一轮异步组合。
 
+## 构造器上的静态方法
+
+race、all、any和allSettled都是构造器上的静态方法，它们实际上是在解决不同的**异步任务协调问题**。
+
+这些方法不负责启动异步任务，而是负责协调一组已经提供给它们的Promise或者Thenable，并把多个异步结果给组合成一个新的Promise，例如：
+
+```js
+const p1 = fetch("/api/user");
+const p2 = fetch("/api/config");
+
+const result = Promise.all([p1, p2]);
+```
+
+fetch调用时候已经启动了请求，Promise.all 做的是等待并组合它们的结果；
+
+![](https://pub-dd8e151a60af44cfbe36beaaf0ad54e8.r2.dev/2026/12/1798372136069-d14w6oss.webp)
+
+all使用的是计数器+结果数组实现的，假设我们有三个异步任务：
+
+```ts
+const p1 = Promise.resolve("A");
+const p2 = Promise.resolve("B");
+const p3 = Promise.resolve("C");
+
+const result = Promise.all([p1, p2, p3]);
+```
+
+最终结果：
+
+```
+["A", "B", "C"]
+```
+
+这里有一个非常重要的问题：**异步任务完成的顺序不一定等于输入顺序。**
+
+虽然完成顺序是：
+
+```
+B → C → A
+```
+
+但是最终输出依然是：
+
+```
+["A", "B", "C"]
+```
+
+为什么？
+
+因为 `Promise.all()` 保存的是每个任务在输入数组中的索引，而不是按照完成顺序 `push` 结果。
+
+```ts
+function myAll(promises) {
+    return new Promise((resolve, reject) => {
+        const results = [];
+
+        let completedCount = 0;
+
+        promises = Array.from(promises);
+
+        if (promises.length === 0) {
+            resolve([]);
+            return;
+        }
+
+        promises.forEach((promise, index) => {
+            Promise.resolve(promise).then(
+                value => {
+                    // 按照原始索引保存结果
+                    results[index] = value;
+
+                    completedCount++;
+
+                    // 所有任务成功后统一 resolve
+                    if (completedCount === promises.length) {
+                        resolve(results);
+                    }
+                },
+                reason => {
+                    // 任何一个失败，整体立即 reject
+                    reject(reason);
+                }
+            );
+        });
+    });
+}
+```
+
+牢记这里的计数器的使用方法。`Promise.all()` 不仅接受原生 Promise，还接受普通值和 Thenable：
+
+```ts
+Promise.all([
+    100,
+    Promise.resolve(200),
+    {
+        then(resolve) {
+            resolve(300);
+        }
+    }
+]);
+```
+race是竞赛，谁先完成就用谁的结果：
+
+```ts
+const p1 = new Promise(resolve => {
+    setTimeout(() => resolve("A"), 3000);
+});
+
+const p2 = new Promise(resolve => {
+    setTimeout(() => resolve("B"), 1000);
+});
+
+const p3 = new Promise(resolve => {
+    setTimeout(() => resolve("C"), 2000);
+});
+
+Promise.race([p1, p2, p3]).then(console.log);
+```
+
+这里不需要计数器，也不需要结果数组。
+
+它只需要把每个 Promise 的结果都接到同一个外部 Promise 上：
+
+```ts
+function myRace(promises) {
+    return new Promise((resolve, reject) => {
+        for (const promise of promises) {
+            Promise.resolve(promise).then(
+                resolve,
+                reject
+            );
+        }
+    });
+}
+```
+
+你可以看到：
+
+```ts
+Promise.resolve(promise).then(resolve, reject);
+```
+
+每个任务都在竞争调用同一对 `resolve` 和 `reject`。但 Promise 有一个非常重要的性质：**状态一旦敲定，就不能再改变。**
+
+例如：
+
+```ts
+const p = new Promise(resolve => {
+    resolve("first");
+    resolve("second");
+    resolve("third");
+});
+
+p.then(console.log);
+```
+
+最终只会输出：
+
+```
+first
+```
+
+所以 `race` 不需要自己维护一个 `hasWinner` 标志。外层 Promise 自身的状态机制就能保证只有第一个有效的敲定结果生效。
+
+race主要牢记的是Promise的不变性，这个是重要的特性。
+
+注意一个边界情况：
+
+```ts
+Promise.race([]).then(console.log);
+```
+
+这个 Promise 会永远处于 Pending，因为没有任何竞争者能够敲定它。
+
+any只会关心第一个成功的结果，感觉和race有些像，假设：
+
+```ts
+const p1 = Promise.reject("A failed");
+
+const p2 = new Promise(resolve => {
+    setTimeout(() => resolve("B success"), 2000);
+});
+
+const p3 = Promise.reject("C failed");
+
+Promise.any([p1, p2, p3]).then(console.log);
+```
+
+最终结果：
+
+```
+B success
+```
+
+虽然 `p1` 和 `p3` 更早失败，但是 `any` 不关心单个任务的失败，只关心有没有任务成功。
+
+如果所有任务都失败：
+
+```ts
+Promise.any([
+    Promise.reject("A"),
+    Promise.reject("B"),
+    Promise.reject("C")
+]).catch(error => {
+    console.log(error instanceof AggregateError); // true
+    console.log(error.errors); // ["A", "B", "C"]
+});
+```
+
+最终得到 `AggregateError`，其中的 `errors` 按照输入顺序记录拒绝原因。
+
+实现方法：
+
+```ts
+function myAny(promises) {
+    return new Promise((resolve, reject) => {
+        const errors = [];
+
+        let rejectedCount = 0;
+
+        promises = Array.from(promises);
+
+        if (promises.length === 0) {
+            reject(new AggregateError([], "All promises were rejected"));
+            return;
+        }
+
+        promises.forEach((promise, index) => {
+            Promise.resolve(promise).then(
+                // 第一个成功的任务直接决定结果
+                resolve,
+
+                reason => {
+                    errors[index] = reason;
+                    rejectedCount++;
+
+                    // 所有任务都失败才整体失败
+                    if (rejectedCount === promises.length) {
+                        reject(
+                            new AggregateError(
+                                errors,
+                                "All promises were rejected"
+                            )
+                        );
+                    }
+                }
+            );
+        });
+    });
+}
+```
+
+这里需要使用计数器模式，和all的结构很像，all是成功数量达到总数成功，这里是失败数量达到总数就是失败。
+
+ **Promise.allSettled()：不关心成败，只等待全部完成**
+
+假设我们有三个请求：
+
+```ts
+const tasks = [
+    Promise.resolve("User"),
+    Promise.reject("Config Error"),
+    Promise.resolve("Permission")
+];
+
+Promise.allSettled(tasks).then(console.log);
+```
+
+结果：
+
+```json
+[
+    { status: "fulfilled", value: "User" },
+    { status: "rejected", reason: "Config Error" },
+    { status: "fulfilled", value: "Permission" }
+]
+```
+
+这里的设计就很直观了：
+
+- 每个任务成功，都记录 `{ status: "fulfilled", value }`。
+    
+- 每个任务失败，都记录 `{ status: "rejected", reason }`。
+    
+- 无论成功还是失败，都增加完成计数。
+    
+- 等全部完成后，再统一 resolve。
+    
+
+它实际上可以看作一个特殊的 `Promise.all()`：**先把每个任务的成功和失败都转换成普通的结果对象，再等待所有结果。**
+
+简化实现：
+
+```ts
+function myAllSettled(promises) {
+    return new Promise(resolve => {
+        const results = [];
+
+        let completedCount = 0;
+
+        promises = Array.from(promises);
+
+        if (promises.length === 0) {
+            resolve([]);
+            return;
+        }
+
+        promises.forEach((promise, index) => {
+            Promise.resolve(promise).then(
+                value => {
+                    results[index] = {
+                        status: "fulfilled",
+                        value
+                    };
+
+                    completedCount++;
+
+                    if (completedCount === promises.length) {
+                        resolve(results);
+                    }
+                },
+
+                reason => {
+                    results[index] = {
+                        status: "rejected",
+                        reason
+                    };
+
+                    completedCount++;
+
+                    if (completedCount === promises.length) {
+                        resolve(results);
+                    }
+                }
+            );
+        });
+    });
+}
+```
+
